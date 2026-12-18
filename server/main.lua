@@ -1,4 +1,5 @@
 -- Blink Companion by ox0n — server-side companion for Blink PC-checks.
+-- WORK IN PROGRESS: results and functionality are not guaranteed.
 --
 -- What this does (server-side ground truth Blink cannot see from the client):
 --   * Honeypot events: registers plausible admin/action event names that no

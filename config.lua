@@ -1,6 +1,8 @@
 Config = {}
 
 -- Blink Companion by ox0n — configuration.
+-- WORK IN PROGRESS: results and functionality are not guaranteed. Treat
+-- incidents as leads to corroborate, never proof on their own.
 -- This resource is LOG-ONLY by default: it records incidents for staff
 -- review and never kicks or bans anybody on its own. Actions below are
 -- opt-in and off unless you explicitly enable them.

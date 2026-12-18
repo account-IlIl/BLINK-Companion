@@ -10,6 +10,11 @@ resource mid-session — but the server can. Blink Companion is the other half:
 a standalone, event-driven FiveM resource that logs exactly those moments so
 staff can correlate them with a Blink client-side scan timeline.
 
+> **Work in progress.** BLINK-Companion is under active development.
+> Detection results and functionality are **not guaranteed** — treat every
+> incident as a lead for staff review to corroborate, never as automatic
+> proof, and never as an auto-ban.
+
 **Log-only by default.** It records incidents for staff review and never
 kicks or bans anybody unless you explicitly turn it on in the config.
 
