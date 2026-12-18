@@ -1,26 +1,56 @@
 -- Blink Companion by ox0n — server-side companion for Blink PC-checks.
 -- WORK IN PROGRESS: results and functionality are not guaranteed.
 --
--- What this does (server-side ground truth Blink cannot see from the client):
---   * Honeypot events: registers plausible admin/action event names that no
---     legitimate client ever fires. Menus/executors that blindly call server
---     events (or probe dumped event lists) trip them; the invoking resource
---     is recorded via GetInvokingResource().
---   * Resource-stop alerts: logs when watched resources (your anti-cheat)
---     stop/start mid-session.
---   * Session log: join/drop timestamps + configured identifiers, so staff
---     can correlate a server-side incident window with Blink's client-side
---     timeline (Prefetch/BAM/crash-dump times).
+-- Server-side ground truth Blink cannot see from the client:
+--   * Honeypot events: plausible admin/action event names no legitimate
+--     client fires (per-server suffix). Hits record player, framework info,
+--     identifiers, arguments and the invoking resource. Burst hits escalate.
+--   * Economy anomalies: large/windowed positive money deltas via the
+--     QBCore/Qbox money-change hook (inert without those frameworks).
+--   * Vehicle-creation bursts: spawn-menu shape via entityCreating.
+--   * Resource lifecycle: watched-resource (anti-cheat) stop/start/loop
+--     alerts, plus name-pattern watches for resources you forgot to list.
+--   * Session intelligence: join/drop, duplicate-identifier sessions,
+--     reconnect loops, identifier renames — timestamps correlate with
+--     Blink's client-side timeline.
 --
--- Everything is log-only by default (Config.HoneypotAction = 'log') and
--- event-driven: no tick loops, no per-frame cost. Every handler is fail-soft.
+-- Everything is log-only by default (Config.HoneypotAction = 'log'),
+-- event-driven with lazy window pruning (no tick loops), framework-optional
+-- (standalone works), and fail-soft per handler.
 
-local INCIDENT_FILE = 'incidents.jsonl'
-
-local sessions = {}      -- [tostring(source)] = { joinedAt, name }
-local lastHoneypot = {}  -- ["<source>|<event>"] = os.time()
-local counts = { honeypots = 0, lastHoneypotAt = 0 }
+local RESOURCE_STARTED_AT = os.time()
 local SUFFIX = Config.EventSuffix or 'changeme'
+
+local sessions = {}          -- [tostring(source)] = { joinedAt, name, license }
+local lastHoneypot = {}      -- ["<source>|<event>"] = os.time()
+local honeypotHits = {}      -- [tostring(source)] = {{t=,},...}
+local burstLoggedAt = {}     -- [tostring(source)] = os.time()
+local moneyWindows = {}      -- [tostring(source)] = {{t=, v=amount},...}
+local moneyLoggedAt = {}     -- [tostring(source).."|single"|"window"] = os.time()
+local vehicleWindows = {}    -- [tostring(source)] = {{t=,},...}
+local vehicleLoggedAt = {}   -- [tostring(source)] = os.time()
+local licenseToSource = {}   -- license value -> tostring(source)
+local lastNameByLicense = {} -- license value -> player name
+local joinTimes = {}         -- license value -> {{t=,},...}
+local reconnectLoggedAt = {} -- license value -> os.time()
+local watchedStartedAt = {}  -- resource name -> os.time()
+local watchedStopTimes = {}  -- resource name -> {{t=,},...}
+local stoppedResources = {}  -- resource name -> true
+
+local seq = 0
+local ring = {} -- last 100 incident payloads for /blinkrecent
+local counts = { total = 0 }
+
+-- --------------------------------------------------------------------- util
+local function truncate(s, maxLen)
+    s = tostring(s)
+    if #s <= maxLen then return s end
+    return s:sub(1, maxLen - 3) .. '...'
+end
+
+local function incidentFileName()
+    return ('incidents-%s.jsonl'):format(os.date('!%Y-%m-%d'))
+end
 
 local function collectIdentifiers(src)
     local out = {}
@@ -35,53 +65,167 @@ local function collectIdentifiers(src)
     return out
 end
 
+local function isTrusted(payload)
+    if payload.invokingResource then
+        for _, name in ipairs(Config.TrustedResources or {}) do
+            if name == payload.invokingResource then return true end
+        end
+    end
+    if payload.frameworkGroup then
+        for _, g in ipairs(Config.TrustedGroups or {}) do
+            if g == payload.frameworkGroup then return true end
+        end
+    end
+    if type(payload.identifiers) == 'table' then
+        for kind, value in pairs(payload.identifiers) do
+            for _, trusted in ipairs(Config.TrustedIdentifiers or {}) do
+                if trusted == (kind .. ':' .. value) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local DOWNGRADE = { critical = 'medium', high = 'info', medium = 'info' }
+
+-- Append {t=now, v=value} to a per-key time queue, prune outside the window,
+-- return the queue. Lazy pruning only runs when the key is touched.
+local function pushWindow(map, key, value, now, windowSeconds)
+    local q = map[key]
+    if not q then q = {} map[key] = q end
+    q[#q + 1] = { t = now, v = value }
+    while q[1] and (now - q[1].t) > windowSeconds do table.remove(q, 1) end
+    return q
+end
+
+local function windowSum(q)
+    local sum = 0
+    for _, e in ipairs(q) do sum = sum + (e.v or 0) end
+    return sum
+end
+
+local function serializeArgs(args)
+    local parts = {}
+    for i = 1, math.min(#args, 4) do
+        local v = args[i]
+        local tv = type(v)
+        if tv == 'table' then
+            parts[#parts + 1] = '<table>'
+        elseif tv == 'string' then
+            parts[#parts + 1] = truncate(v, 60)
+        else
+            parts[#parts + 1] = tostring(v)
+        end
+    end
+    return truncate(table.concat(parts, ', '), 220)
+end
+
+-- ------------------------------------------------------------------- output
+local WEBHOOK_COLORS = { info = 5793266, medium = 16098851, high = 15158332, critical = 10038562 }
+
 local function sendWebhook(payload)
     if not Config.WebhookUrl or Config.WebhookUrl == '' then return end
-    pcall(PerformHttpRequest, Config.WebhookUrl, function() end, 'POST',
-        json.encode({
-            username = 'Blink Companion',
-            embeds = {
-                {
-                    title = payload.type .. ' — ' .. (payload.severity or 'info'),
-                    description = payload.message or '',
-                    color = payload.severity == 'high' and 15158332 or 5793266,
-                    fields = {
-                        { name = 'Player', value = tostring(payload.playerName or '?') .. ' (id ' .. tostring(payload.source) .. ')', inline = true },
-                        { name = 'Invoking resource', value = tostring(payload.invokingResource or '-'), inline = true },
-                        { name = 'Event', value = tostring(payload.event or '-'), inline = true },
-                    },
-                    footer = { text = 'Blink Companion by ox0n — evidence for staff review, never an auto-ban' },
-                },
+    local idLines = {}
+    if type(payload.identifiers) == 'table' then
+        for kind, value in pairs(payload.identifiers) do
+            idLines[#idLines + 1] = kind .. ':' .. value
+        end
+    end
+    local fields = {
+        { name = 'Player', value = truncate(tostring(payload.playerName or '?') .. ' (id ' .. tostring(payload.source) .. ')', 200), inline = true },
+        { name = 'Framework', value = truncate(tostring(payload.framework or '-') .. (payload.job and (' / ' .. payload.job) or '') .. (payload.frameworkGroup and (' / ' .. payload.frameworkGroup) or ''), 200), inline = true },
+        { name = 'Invoking resource', value = truncate(payload.invokingResource or payload.resourceName or '-', 200), inline = true },
+        { name = 'Event', value = truncate(payload.event or '-', 200), inline = true },
+        { name = 'Identifiers', value = truncate(#idLines > 0 and table.concat(idLines, '\n') or '-', 400), inline = false },
+    }
+    if payload.argsPreview and payload.argsPreview ~= '' then
+        fields[#fields + 1] = { name = 'Arguments', value = truncate(payload.argsPreview, 400), inline = false }
+    end
+    local content = nil
+    if payload.severity == 'critical' and Config.WebhookMentionRoleId and Config.WebhookMentionRoleId ~= '' then
+        content = ('<@&%s>'):format(Config.WebhookMentionRoleId)
+    end
+    local body = {
+        username = 'Blink Companion',
+        embeds = {
+            {
+                title = truncate((payload.type or 'incident') .. ' — ' .. (payload.severity or 'info'), 120),
+                description = truncate(payload.message or '', 900),
+                color = WEBHOOK_COLORS[payload.severity] or WEBHOOK_COLORS.info,
+                fields = fields,
+                footer = { text = 'Blink Companion by ox0n (WIP — results not guaranteed) — evidence for staff review, never an auto-ban' },
             },
-        }),
-        { ['Content-Type'] = 'application/json' })
+        },
+    }
+    if content then body.content = content end
+    pcall(PerformHttpRequest, Config.WebhookUrl, function() end, 'POST',
+        json.encode(body), { ['Content-Type'] = 'application/json' })
 end
 
-local function appendIncident(payload)
+local function appendIncident(payload, opts)
+    opts = opts or {}
+    seq = seq + 1
+    payload.schema = 2
+    payload.seq = seq
     payload.ts = os.time()
+    payload.tsIso = os.date('!%Y-%m-%dT%H:%M:%SZ', payload.ts)
+    payload.server = Config.ServerName
     payload.resource = GetCurrentResourceName()
-    local line = json.encode(payload)
-    print(('[blink-companion] %s | %s | player=%s (id %s) resource=%s event=%s'):format(
-        payload.severity or 'info', payload.type, payload.playerName or '?',
-        tostring(payload.source), tostring(payload.invokingResource or payload.resourceName or '-'),
+
+    if payload.source ~= nil and BlinkFramework then
+        local fw = BlinkFramework.getInfo(payload.source)
+        payload.framework = fw.framework or BlinkFramework.name
+        payload.job = fw.job
+        payload.frameworkGroup = fw.group
+    end
+
+    if opts.downgradeIfTrusted ~= false and isTrusted(payload) and DOWNGRADE[payload.severity] then
+        payload.severity = DOWNGRADE[payload.severity]
+        payload.trusted = true
+    end
+
+    counts.total = counts.total + 1
+    counts[payload.type] = (counts[payload.type] or 0) + 1
+
+    ring[#ring + 1] = payload
+    if #ring > 100 then table.remove(ring, 1) end
+
+    local fwText = payload.framework and (' framework=' .. payload.framework .. (payload.job and ('/' .. payload.job) or '')) or ''
+    print(('[blink-companion][%s] %s%s | player=%s (id %s) resource=%s event=%s'):format(
+        string.upper(payload.severity or 'info'), payload.type, fwText, payload.playerName or '?',
+        tostring(payload.source), tostring(payload.invokingResource or payload.resourceName or payload.resource or '-'),
         tostring(payload.event or '-')))
 
+    local line = json.encode(payload)
     pcall(function()
-        local existing = LoadResourceFile(GetCurrentResourceName(), INCIDENT_FILE) or ''
+        local fname = incidentFileName()
+        local existing = LoadResourceFile(GetCurrentResourceName(), fname) or ''
         if #existing <= (Config.MaxIncidentFileBytes or 1048576) then
-            SaveResourceFile(GetCurrentResourceName(), INCIDENT_FILE, existing .. line .. '\n')
+            SaveResourceFile(GetCurrentResourceName(), fname, existing .. line .. '\n')
         end
     end)
+
     sendWebhook(payload)
+
+    if Config.EmitIncidentEvent then
+        pcall(function() TriggerEvent('blink-companion:incident', payload) end)
+    end
+    return payload
 end
 
-local function takeAction(src, eventName)
+local function playerNameOf(src)
+    local ok, name = pcall(GetPlayerName, src)
+    if ok then return name end
+    return nil
+end
+
+local function takeAction(src)
     local action = Config.HoneypotAction or 'log'
     if action == 'log' then return end
     if action == 'ban' and type(Config.BanPlayer) == 'function' then
         local ok = pcall(Config.BanPlayer, src, Config.ActionReason)
         if ok then return end
-        action = 'kick' -- fall through: custom ban hook failed/missing
+        action = 'kick'
     end
     if action == 'kick' then
         pcall(DropPlayer, src, Config.ActionReason)
@@ -90,16 +234,12 @@ end
 
 -- ---------------------------------------------------------------- honeypots
 local HONEYPOT_BASES = {
-    'sysop:grantFunds',
-    'sysop:healSelf',
-    'sysop:revivePlayer',
-    'sysop:spawnVehicle',
-    'sysop:setGroup',
-    'sysop:addItem',
-    'sysop:removeItem',
-    'sysop:teleportTo',
-    'sysop:freezePlayer',
-    'sysop:killPlayer',
+    'sysop:grantFunds', 'sysop:healSelf', 'sysop:revivePlayer', 'sysop:spawnVehicle',
+    'sysop:setGroup', 'sysop:setJob', 'sysop:addItem', 'sysop:removeItem',
+    'sysop:teleportTo', 'sysop:freezePlayer', 'sysop:killPlayer', 'sysop:giveCash',
+    'sysop:spawnPed', 'sysop:deleteVehicle',
+    'admin:grantCash', 'admin:healPlayer', 'admin:spawnVehicle', 'admin:teleportToPlayer',
+    'admin:setGroup', 'admin:addMoney',
 }
 
 for _, base in ipairs(HONEYPOT_BASES) do
@@ -107,12 +247,27 @@ for _, base in ipairs(HONEYPOT_BASES) do
     RegisterNetEvent(eventName)
     AddEventHandler(eventName, function(...)
         local src = source
-        local key = tostring(src) .. '|' .. eventName
         local now = os.time()
-        counts.honeypots = counts.honeypots + 1
-        counts.lastHoneypotAt = now
+        local key = tostring(src) .. '|' .. eventName
+        counts.honeypots = (counts.honeypots or 0) + 1
         local throttled = (lastHoneypot[key] and (now - lastHoneypot[key]) < (Config.HoneypotThrottleSeconds or 10)) or false
         lastHoneypot[key] = now
+
+        -- Burst tracking runs even when the single-hit log is throttled.
+        local hits = pushWindow(honeypotHits, tostring(src), 1, now, Config.HoneypotBurstWindowSeconds or 60)
+        if #hits >= (Config.HoneypotBurstCount or 5) and not (burstLoggedAt[tostring(src)] and (now - burstLoggedAt[tostring(src)]) < 300) then
+            burstLoggedAt[tostring(src)] = now
+            appendIncident({
+                type = 'honeypot_burst',
+                severity = 'critical',
+                source = src,
+                playerName = playerNameOf(src),
+                identifiers = collectIdentifiers(src),
+                event = eventName,
+                hitsInWindow = #hits,
+                message = ('%d honeypot hits in %ds — systematic event probing/firing.'):format(#hits, Config.HoneypotBurstWindowSeconds or 60),
+            })
+        end
         if throttled then return end
 
         local invoking = nil
@@ -123,96 +278,298 @@ for _, base in ipairs(HONEYPOT_BASES) do
             type = 'honeypot',
             severity = 'high',
             source = src,
-            playerName = GetPlayerName(src),
+            playerName = playerNameOf(src),
             identifiers = collectIdentifiers(src),
             event = eventName,
             invokingResource = invoking,
+            argsPreview = Config.LogHoneypotArgs and serializeArgs({ ... }) or nil,
             message = 'Honeypot event fired by client (no legitimate resource fires this).',
         })
-        takeAction(src, eventName)
+        takeAction(src)
     end)
 end
 
+-- ------------------------------------------------------------ money anomalies
+-- QBCore/Qbox fire these server-internally with the player id as first arg.
+-- Registered unconditionally: never firing is harmless without the framework.
+local function onMoneyChange(srcArg, moneyType, amount, reason)
+    local src = tonumber(srcArg)
+    if not src or not playerNameOf(src) then return end
+    local value = tonumber(amount) or 0
+    if value <= 0 then return end
+    local now = os.time()
+    local srcKey = tostring(src)
+    local window = pushWindow(moneyWindows, srcKey, value, now, Config.MoneyWindowSeconds or 60)
+
+    local function maybeLog(kind, severity, message, extra)
+        local mkey = srcKey .. '|' .. kind
+        if moneyLoggedAt[mkey] and (now - moneyLoggedAt[mkey]) < 60 then return end
+        moneyLoggedAt[mkey] = now
+        local payload = {
+            type = 'money_anomaly',
+            severity = severity,
+            source = src,
+            playerName = playerNameOf(src),
+            identifiers = collectIdentifiers(src),
+            moneyType = tostring(moneyType),
+            amount = value,
+            reason = reason and truncate(tostring(reason), 120) or nil,
+            windowSum = windowSum(window),
+            message = message,
+        }
+        for k, v in pairs(extra or {}) do payload[k] = v end
+        appendIncident(payload)
+    end
+
+    local large = Config.LargeMoneyDelta or 0
+    local windowThreshold = Config.MoneyWindowThreshold or 0
+    if large > 0 and value >= large then
+        maybeLog('single', 'medium', ('Single positive money delta +%s (%s).'):format(tostring(value), tostring(moneyType)))
+    elseif windowThreshold > 0 and windowSum(window) >= windowThreshold then
+        maybeLog('window', 'medium', ('Positive money window sum +%s in %ds (%s).'):format(
+            tostring(windowSum(window)), Config.MoneyWindowSeconds or 60, tostring(moneyType)))
+    end
+end
+
+RegisterNetEvent('QBCore:Server:OnMoneyChange')
+AddEventHandler('QBCore:Server:OnMoneyChange', onMoneyChange)
+RegisterNetEvent('qbx_core:server:onMoneyChange')
+AddEventHandler('qbx_core:server:onMoneyChange', onMoneyChange)
+
+-- ------------------------------------------------------------ vehicle bursts
+AddEventHandler('entityCreating', function(entity)
+    local src = tonumber(source)
+    if not src or src <= 0 then return end
+    local ok, etype = pcall(GetEntityType, entity)
+    if not ok or etype ~= 2 then return end -- vehicles only
+    local now = os.time()
+    local srcKey = tostring(src)
+    local q = pushWindow(vehicleWindows, srcKey, 1, now, Config.VehicleBurstWindowSeconds or 60)
+    local threshold = Config.VehicleBurstThreshold or 10
+    if #q < threshold then return end
+    if vehicleLoggedAt[srcKey] and (now - vehicleLoggedAt[srcKey]) < 120 then return end
+    vehicleLoggedAt[srcKey] = now
+    appendIncident({
+        type = 'vehicle_burst',
+        severity = 'medium',
+        source = src,
+        playerName = playerNameOf(src),
+        identifiers = collectIdentifiers(src),
+        creationsInWindow = #q,
+        message = ('%d player-created vehicles in %ds — spawn-menu shape (ambient/server vehicles ignored).'):format(
+            #q, Config.VehicleBurstWindowSeconds or 60),
+    })
+end)
+
 -- ------------------------------------------------------------ resource watch
-local function isWatched(resourceName)
+local function isWatchedExact(resourceName)
     for _, name in ipairs(Config.WatchedResources or {}) do
         if name == resourceName then return true end
     end
     return false
 end
 
+local function matchesWatchPattern(resourceName)
+    local low = string.lower(resourceName)
+    for _, pat in ipairs(Config.WatchNamePatterns or {}) do
+        if string.find(low, string.lower(pat), 1, true) then return true end
+    end
+    return false
+end
+
 AddEventHandler('onResourceStop', function(resourceName)
-    if not isWatched(resourceName) then return end
-    appendIncident({
-        type = 'resource_stop',
-        severity = 'high',
-        resourceName = resourceName,
-        message = 'Watched resource stopped. If this was not a planned restart, investigate immediately (cheaters stop anti-cheat resources before screenshares).',
-    })
+    local now = os.time()
+    stoppedResources[resourceName] = true
+    if isWatchedExact(resourceName) then
+        local startedAt = watchedStartedAt[resourceName]
+        local rapid = startedAt and (now - startedAt) < 120
+        appendIncident({
+            type = 'resource_stop',
+            severity = 'high',
+            resourceName = resourceName,
+            uptimeSeconds = startedAt and (now - startedAt) or nil,
+            message = 'Watched resource stopped' .. (rapid and ' shortly after starting' or '') ..
+                '. If this was not a planned restart, investigate immediately (cheaters stop anti-cheat resources).',
+        })
+        local stops = pushWindow(watchedStopTimes, resourceName, 1, now, 600)
+        if #stops >= 3 then
+            appendIncident({
+                type = 'resource_stop_loop',
+                severity = 'high',
+                resourceName = resourceName,
+                stopsInWindow = #stops,
+                message = ('Watched resource stopped %d times in 10 minutes — stop/restart loop.'):format(#stops),
+            })
+        end
+    elseif matchesWatchPattern(resourceName) then
+        appendIncident({
+            type = 'resource_stop',
+            severity = 'info',
+            resourceName = resourceName,
+            patternMatch = true,
+            message = 'Resource matching a watch pattern stopped (not in WatchedResources — consider adding it).',
+        })
+    end
 end)
 
 AddEventHandler('onResourceStart', function(resourceName)
-    if not isWatched(resourceName) then return end
-    appendIncident({
-        type = 'resource_start',
-        severity = 'info',
-        resourceName = resourceName,
-        message = 'Watched resource started.',
-    })
+    local now = os.time()
+    if resourceName == GetCurrentResourceName() then
+        watchedStartedAt[resourceName] = now
+        print(('[blink-companion] started v1.1.0 (framework=%s, suffix=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
+            BlinkFramework and BlinkFramework.name or 'standalone', SUFFIX,
+            Config.HoneypotAction or 'log', #(Config.WatchedResources or {}), incidentFileName()))
+        if SUFFIX == 'change-me-7f3a' then
+            print('[blink-companion] WARNING: Config.EventSuffix is still the public default — change it per server (config.lua).')
+        end
+        return
+    end
+    if isWatchedExact(resourceName) then
+        watchedStartedAt[resourceName] = now
+        local wasStopped = stoppedResources[resourceName]
+        stoppedResources[resourceName] = nil
+        appendIncident({
+            type = 'resource_start',
+            severity = 'info',
+            resourceName = resourceName,
+            afterStop = wasStopped or nil,
+            message = 'Watched resource started' .. (wasStopped and ' (after a stop — restart?)' or '') .. '.',
+        })
+    elseif matchesWatchPattern(resourceName) and stoppedResources[resourceName] then
+        stoppedResources[resourceName] = nil
+        appendIncident({
+            type = 'resource_start',
+            severity = 'info',
+            resourceName = resourceName,
+            patternMatch = true,
+            afterStop = true,
+            message = 'Pattern-matched resource restarted after a stop.',
+        })
+    end
 end)
 
 -- ------------------------------------------------------------------- sessions
 AddEventHandler('playerConnecting', function(playerName)
     local src = source
-    sessions[tostring(src)] = { joinedAt = os.time(), name = playerName }
+    local srcKey = tostring(src)
+    local now = os.time()
+    local identifiers = collectIdentifiers(src)
+    local license = identifiers.license
+    sessions[srcKey] = { joinedAt = now, name = playerName, license = license }
+
+    if license then
+        -- Duplicate live session on the same primary identifier.
+        if Config.DuplicateSessionCheck and licenseToSource[license] and licenseToSource[license] ~= srcKey then
+            appendIncident({
+                type = 'duplicate_session',
+                severity = 'medium',
+                source = src,
+                playerName = playerName,
+                identifiers = identifiers,
+                otherSource = tonumber(licenseToSource[license]),
+                message = 'Same license identifier connected from two player ids at once.',
+            })
+        end
+        licenseToSource[license] = srcKey
+
+        -- Rename tracking (same license, new name).
+        local prevName = lastNameByLicense[license]
+        if prevName and prevName ~= playerName then
+            appendIncident({
+                type = 'session_rename',
+                severity = 'info',
+                source = src,
+                playerName = playerName,
+                identifiers = identifiers,
+                previousName = prevName,
+                message = 'Player name changed for this license since a previous session.',
+            })
+        end
+        lastNameByLicense[license] = playerName
+
+        -- Reconnect loop.
+        local joins = pushWindow(joinTimes, license, 1, now, Config.ReconnectLoopWindowSeconds or 300)
+        if #joins >= (Config.ReconnectLoopCount or 5)
+            and not (reconnectLoggedAt[license] and (now - reconnectLoggedAt[license]) < 300) then
+            reconnectLoggedAt[license] = now
+            appendIncident({
+                type = 'reconnect_loop',
+                severity = 'medium',
+                source = src,
+                playerName = playerName,
+                identifiers = identifiers,
+                joinsInWindow = #joins,
+                message = ('%d joins for one license in %ds — reconnect loop shape.'):format(
+                    #joins, Config.ReconnectLoopWindowSeconds or 300),
+            })
+        end
+    end
+
     if Config.LogSessions then
         appendIncident({
             type = 'session_join',
             severity = 'info',
             source = src,
             playerName = playerName,
-            identifiers = collectIdentifiers(src),
+            identifiers = identifiers,
             message = 'Player connecting.',
-        })
+        }, { downgradeIfTrusted = false })
     end
 end)
 
 AddEventHandler('playerDropped', function(reason)
     local src = source
-    local session = sessions[tostring(src)]
-    sessions[tostring(src)] = nil
+    local srcKey = tostring(src)
+    local session = sessions[srcKey]
+    sessions[srcKey] = nil
+    if session and session.license and licenseToSource[session.license] == srcKey then
+        licenseToSource[session.license] = nil
+    end
     if Config.LogSessions then
+        local identifiers = collectIdentifiers(src)
+        if session and session.license and not identifiers.license then
+            identifiers.license = session.license
+        end
         appendIncident({
             type = 'session_drop',
             severity = 'info',
             source = src,
-            playerName = session and session.name or GetPlayerName(src),
-            identifiers = collectIdentifiers(src),
+            playerName = session and session.name or playerNameOf(src),
+            identifiers = identifiers,
             durationSeconds = session and (os.time() - session.joinedAt) or nil,
             message = 'Player dropped: ' .. tostring(reason),
-        })
+        }, { downgradeIfTrusted = false })
     end
 end)
 
 -- -------------------------------------------------------------------- status
--- Server-console / ACE-restricted: /blinkstatus (add an ACE: add_ace group.admin blinkcompanion.status allow)
-RegisterCommand('blinkstatus', function(src)
-    local watched = 0
-    for _ in ipairs(Config.WatchedResources or {}) do watched = watched + 1 end
-    print(('[blink-companion] honeypots=%d last=%d watchedResources=%d file=%s'):format(
-        counts.honeypots, counts.lastHoneypotAt, watched, INCIDENT_FILE))
+local function chatOrPrint(src, text)
+    print(text)
     if src and src > 0 then
-        pcall(TriggerClientEvent, 'chat:addMessage', src, {
-            args = { '[blink-companion]', ('honeypots: %d, watched resources: %d'):format(counts.honeypots, watched) },
-        })
+        pcall(TriggerClientEvent, 'chat:addMessage', src, { args = { '[blink-companion]', text } })
     end
+end
+
+RegisterCommand('blinkstatus', function(src)
+    local active = 0
+    for _ in pairs(sessions) do active = active + 1 end
+    chatOrPrint(src, ('[blink-companion] framework=%s uptime=%ds incidents=%d (honeypots=%d) activeSessions=%d watched=%d file=%s'):format(
+        BlinkFramework and BlinkFramework.name or 'standalone', os.time() - RESOURCE_STARTED_AT,
+        counts.total, counts.honeypots or 0, active, #(Config.WatchedResources or {}), incidentFileName()))
 end, true)
 
-AddEventHandler('onResourceStart', function(resourceName)
-    if resourceName ~= GetCurrentResourceName() then return end
-    print(('[blink-companion] started (suffix=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
-        SUFFIX, Config.HoneypotAction or 'log', #(Config.WatchedResources or {}), INCIDENT_FILE))
-    if SUFFIX == 'change-me-7f3a' then
-        print('[blink-companion] WARNING: Config.EventSuffix is still the public default — change it per server (config.lua).')
+RegisterCommand('blinkrecent', function(src, args)
+    local n = tonumber(args and args[1]) or 5
+    if n < 1 then n = 1 elseif n > 20 then n = 20 end
+    local startIdx = math.max(1, #ring - n + 1)
+    if #ring == 0 then
+        chatOrPrint(src, '[blink-companion] no incidents yet this resource uptime.')
+        return
     end
-end)
+    for i = startIdx, #ring do
+        local p = ring[i]
+        chatOrPrint(src, ('#%d [%s] %s player=%s (id %s) %s'):format(
+            p.seq or i, string.upper(p.severity or 'info'), p.type or '?',
+            p.playerName or p.resourceName or '?', tostring(p.source), truncate(p.message or '', 140)))
+    end
+end, true)

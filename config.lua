@@ -43,11 +43,71 @@ Config.LogSessions = true
 
 -- Discord webhook URL for incident alerts. Empty = off (recommended default;
 -- incidents are always logged to the server console and incidents.jsonl).
+-- Role to @mention on critical incidents (role id, empty = nobody).
+Config.WebhookMentionRoleId = ''
 Config.WebhookUrl = ''
 
 -- Cap for incidents.jsonl appends: once the file passes this size (bytes),
 -- new incidents still go to console/webhook but stop appending to the file
 -- so a spammy problem can't grow it forever. Rotate/delete manually.
 Config.MaxIncidentFileBytes = 1048576
+
+-- ---------------------------------------------------------------------------
+-- v1.1.0 detection tuning (all detections are log-only incidents unless
+-- Config.HoneypotAction above says otherwise; trusted staff are downgraded).
+
+-- Server label written into every incident (helps when correlating logs
+-- from multiple servers). Free text.
+Config.ServerName = 'FiveM server'
+
+-- Log the (truncated) arguments a honeypot was fired with. Menus often pass
+-- the target/amount, which is useful evidence. Keep on; values are capped.
+Config.LogHoneypotArgs = true
+
+-- Burst escalation: this many honeypot hits from one player inside the
+-- window escalates the incident to critical severity.
+Config.HoneypotBurstCount = 5
+Config.HoneypotBurstWindowSeconds = 60
+
+-- Vehicle-creation burst (entityCreating, vehicles only, player-created):
+-- >= VehicleBurstThreshold creations inside the window logs an incident
+-- (spawn-menu shape). Ambient/server-created vehicles are ignored.
+Config.VehicleBurstThreshold = 10
+Config.VehicleBurstWindowSeconds = 60
+
+-- Money anomalies (QBCore/Qbox 'OnMoneyChange' hook; ESX has no equivalent
+-- core event, so this is inert there). A single positive delta at/above
+-- LargeMoneyDelta, or a positive window sum at/above MoneyWindowThreshold,
+-- logs an incident. Set either to 0 to disable that check.
+Config.LargeMoneyDelta = 250000
+Config.MoneyWindowThreshold = 1000000
+Config.MoneyWindowSeconds = 60
+
+-- Session anomalies:
+--  * same primary identifier connected from two player ids at once, and
+--  * >= ReconnectLoopCount joins for one identifier inside the window.
+Config.DuplicateSessionCheck = true
+Config.ReconnectLoopCount = 5
+Config.ReconnectLoopWindowSeconds = 300
+
+-- Resources/functions trusted to fire events without suspicion. If the
+-- invoking resource is listed here, honeypot severity drops to info.
+-- Also: players whose framework group appears in TrustedGroups (or whose
+-- configured identifiers match TrustedIdentifiers) are downgraded the same
+-- way for honeypot/money incidents. Staff accounts still get logged at info.
+Config.TrustedResources = {}
+Config.TrustedGroups = { 'god', 'admin', 'superadmin' }
+Config.TrustedIdentifiers = {
+    -- 'license:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+}
+
+-- Watch stops of resources whose name matches these plain substrings, even
+-- if not listed in WatchedResources (logged at info). Catches anti-cheat
+-- resources you forgot to list. Set to {} to disable.
+Config.WatchNamePatterns = { 'anticheat', 'anti-cheat', 'ac-resource' }
+
+-- Also emit every incident as a server event other resources can consume:
+--   RegisterNetEvent/AddEventHandler('blink-companion:incident', function(payload) ... end)
+Config.EmitIncidentEvent = true
 
 Config.Debug = false
