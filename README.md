@@ -31,7 +31,8 @@ kicks or bans anybody unless you explicitly turn it on in the config.
   escalate to a critical incident.
 - **Economy anomalies** — large single money deltas and windowed positive
   money sums via the QBCore/Qbox money-change hook (inert on ESX/standalone,
-  which have no equivalent core event).
+  which have no equivalent core event). Spoof-guarded: a client firing the
+  money event naming *another* player is ignored.
 - **Vehicle-creation bursts** — player-created vehicles counted via
   `entityCreating`; spawn-menu shape logs at threshold (ambient/server
   vehicles ignored).

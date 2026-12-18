@@ -1,0 +1,202 @@
+"""Mock FiveM runtime tests for Blink Companion (python/lupa).
+Loads the real config/framework/main Lua with stubbed FiveM natives and
+exercises handlers. Run: pip install lupa && python tests/mock_runtime.py
+"""
+import os
+import sys
+
+from lupa import LuaRuntime
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+lua = LuaRuntime(unpack_returned_tuples=True)
+
+events, handlers, files, printed, commands = {}, {}, {}, [], {}
+
+
+def add_handler(name, fn):
+    handlers.setdefault(name, []).append(fn)
+
+
+lua.globals().RegisterNetEvent = lambda name: events.update({name: True})
+lua.globals().AddEventHandler = add_handler
+lua.globals().SaveResourceFile = lambda res, fname, content: files.update({fname: content}) or True
+lua.globals().LoadResourceFile = lambda res, fname: files.get(fname)
+lua.globals().GetCurrentResourceName = lambda: "blink-companion"
+lua.globals().GetPlayerName = lambda src: "TestPlayer" if src else None
+lua.globals().GetPlayerIdentifiers = lambda src: lua.table_from(
+    ["license:abc123", "discord:999", "steam:1100001", "ip:1.2.3.4"])
+lua.globals().GetInvokingResource = lambda: "some-menu-resource"
+lua.globals().GetResourceState = lambda name: "stopped"
+lua.globals().GetEntityType = lambda entity: 2
+lua.globals().DropPlayer = lambda src, reason: printed.append(f"KICK {src} {reason}")
+lua.globals().RegisterCommand = lambda name, fn, restricted: commands.update({name: fn})
+lua.globals().TriggerClientEvent = lambda *a: None
+lua.globals().PerformHttpRequest = lambda *a: None
+lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
+
+
+def _json_encode(table):
+    import json as _json
+
+    def conv(v):
+        if hasattr(v, "items"):
+            return {str(k): conv(val) for k, val in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [conv(x) for x in v]
+        return v
+
+    return _json.dumps(conv(table), default=str)
+
+
+def _json_decode(raw):
+    import json as _j
+
+    def conv(v):
+        if isinstance(v, dict):
+            return lua.table_from({k: conv(x) for k, x in v.items()})
+        if isinstance(v, list):
+            return lua.table_from([conv(x) for x in v])
+        return v
+
+    return conv(_j.loads(raw))
+
+
+lua.globals()._enc = _json_encode
+lua.globals()._dec = _json_decode
+lua.execute("json = { encode = _enc, decode = _dec }")
+lua.execute("""
+_printed = {}
+function print(...)
+  local parts = {}
+  for i = 1, select('#', ...) do parts[#parts+1] = tostring(select(i, ...)) end
+  _printed[#_printed+1] = table.concat(parts, ' ')
+end
+function _printed_text() return table.concat(_printed, '\\n') end
+""")
+
+for f in ("config.lua", "server/framework.lua", "server/main.lua"):
+    with open(os.path.join(ROOT, *f.split("/")), encoding="utf-8") as fh:
+        lua.execute(fh.read())
+
+fails = []
+
+
+def check(cond, label):
+    print(("PASS " if cond else "FAIL ") + label)
+    if not cond:
+        fails.append(label)
+
+
+def content():
+    return "\n".join(v for k, v in files.items() if k.startswith("incidents"))
+
+
+C = lua.globals().Config
+
+
+def ev(prefix):
+    hits = [k for k in events if k.startswith(prefix + ":")]
+    assert hits, f"no event for {prefix}"
+    return hits[0]
+
+
+check(lua.globals().BlinkFramework.name == "standalone", "standalone framework detected (no cores present)")
+check(ev("economy:adjustBalance") != ev("garage:spawnVehicle"), "per-event hashed suffixes differ")
+check(all("blink" not in k.lower() and "sysop" not in k.lower() for k in events), "no branded/obvious event names")
+
+# honeypot (+args capture, invoking resource, identifier filtering)
+lua.globals().source = 7
+handlers[ev("medical:treatPlayer")][0](42, "someone")
+c = content()
+check('"type": "honeypot"' in c, "honeypot incident")
+check("some-menu-resource" in c, "invoking resource recorded")
+check("42" in c and "someone" in c, "args preview logged")
+check("1100001" not in c and "1.2.3.4" not in c, "steam/ip filtered")
+check('"schema": 2' in c, "schema v2")
+
+# burst (separate player, throttle off, count=3)
+C.HoneypotThrottleSeconds = 0
+C.HoneypotBurstCount = 3
+lua.globals().source = 9
+for evname in ("economy:adjustBalance", "garage:spawnVehicle", "jobs:setGrade"):
+    handlers[ev(evname)][0]()
+check('"type": "honeypot_burst"' in content(), "burst escalates to critical incident")
+
+# money anomaly via QB hook name
+lua.globals().source = 7
+handlers["QBCore:Server:OnMoneyChange"][0](7, "cash", 300000, "test-reason")
+check('"type": "money_anomaly"' in content(), "large money delta logged")
+handlers["QBCore:Server:OnMoneyChange"][0](7, "cash", 10, "tip")
+check(content().count("money_anomaly") == 1, "small money delta not logged")
+
+# vehicle burst (10 creations)
+lua.globals().source = 11
+for _ in range(10):
+    handlers["entityCreating"][0](1234)
+check('"type": "vehicle_burst"' in content(), "vehicle burst logged at threshold")
+
+# sessions: join, duplicate license, rename, drop
+lua.globals().source = 21
+handlers["playerConnecting"][0]("Alice")
+lua.globals().source = 22
+handlers["playerConnecting"][0]("Alice")
+check('"type": "duplicate_session"' in content(), "duplicate license session flagged")
+handlers["playerConnecting"][0]("Alice2")
+check('"type": "session_rename"' in content(), "rename flagged")
+lua.globals().source = 22
+handlers["playerDropped"][0]("left")
+check('"type": "session_drop"' in content(), "drop logged")
+
+# resource watch loop
+C.WatchedResources = lua.table_from({"screenshot-basic"})
+lua.globals().Config.WatchedResources = C.WatchedResources
+for _ in range(3):
+    handlers["onResourceStop"][0]("screenshot-basic")
+    handlers["onResourceStart"][0]("screenshot-basic")
+check('"type": "resource_stop_loop"' in content(), "stop loop flagged")
+
+# sessionstatus / sessionrecent (generic command names)
+check("blinkstatus" not in commands and "blinkrecent" not in commands, "no branded command names")
+commands["sessionstatus"](0)
+check("framework=standalone" in lua.globals()._printed_text(), "sessionstatus reports framework")
+commands["sessionrecent"](0, lua.table_from(["3"]))
+check("#" in lua.globals()._printed_text(), "blinkrecent prints incidents")
+
+# trusted downgrade: honeypot from trusted license becomes info severity
+C.TrustedIdentifiers = lua.table_from(["license:abc123"])
+lua.globals().source = 31
+handlers[ev("interaction:giveCash")][0]()
+check('"severity": "info"' in content() and content().count('"type": "honeypot"') >= 2, "trusted incident downgraded")
+
+# integration event emitted (generic name)
+check(any(p.startswith("EVENT core:securityIncident") for p in printed), "incident event emitted")
+
+# restart-gap self detection: unclean old state -> incident; clean -> none
+import json as _json
+import time as _time
+
+files["state.json"] = _json.dumps({"startedAt": int(_time.time()) - 3600, "cleanShutdown": True})
+for fn in handlers.get("onResourceStart", []):
+    try:
+        fn("blink-companion")
+    except Exception:
+        pass
+check('"type": "companion_restart_gap"' not in content(), "clean restart does not flag gap")
+
+files["state.json"] = _json.dumps({"startedAt": int(_time.time()) - 3600, "cleanShutdown": False})
+for fn in handlers.get("onResourceStart", []):
+    try:
+        fn("blink-companion")
+    except Exception:
+        pass
+check('"type": "companion_restart_gap"' in content(), "unclean restart gap flagged")
+
+# money spoof guard: client (source=99) naming victim 7 must be ignored
+lua.globals().source = 99
+before = content().count("money_anomaly")
+handlers["QBCore:Server:OnMoneyChange"][0](7, "cash", 999999, "spoofed")
+check(content().count("money_anomaly") == before, "spoofed money target ignored")
+
+print("incident lines:", content().count("\n"))
+print("\nRESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILURES: {fails}")
+sys.exit(1 if fails else 0)

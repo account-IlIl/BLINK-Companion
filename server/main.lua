@@ -324,7 +324,16 @@ end
 -- QBCore/Qbox fire these server-internally with the player id as first arg.
 -- Registered unconditionally: never firing is harmless without the framework.
 local function onMoneyChange(srcArg, moneyType, amount, reason)
-    local src = tonumber(srcArg)
+    -- Spoof guard: QBCore/Qbox fire this server-internally with the player id
+    -- as first arg, but a client can also trigger the net event directly and
+    -- name a VICTIM. When the event originates from a client, FiveM sets the
+    -- global `source` to that client — only trust the call if it names
+    -- itself. Server-internal calls have no client source and fall back to
+    -- the explicit arg.
+    local globalSrc = tonumber(source)
+    local argSrc = tonumber(srcArg)
+    if globalSrc and globalSrc > 0 and argSrc ~= globalSrc then return end
+    local src = (globalSrc and globalSrc > 0) and globalSrc or argSrc
     if not src or not playerNameOf(src) then return end
     local value = tonumber(amount) or 0
     if value <= 0 then return end
@@ -336,11 +345,17 @@ local function onMoneyChange(srcArg, moneyType, amount, reason)
         local mkey = srcKey .. '|' .. kind
         if moneyLoggedAt[mkey] and (now - moneyLoggedAt[mkey]) < 60 then return end
         moneyLoggedAt[mkey] = now
+        local invoking = nil
+        if globalSrc and globalSrc > 0 then
+            local okInv, res = pcall(GetInvokingResource)
+            if okInv then invoking = res end
+        end
         local payload = {
             type = 'money_anomaly',
             severity = severity,
             source = src,
             playerName = playerNameOf(src),
+            invokingResource = invoking,
             identifiers = collectIdentifiers(src),
             moneyType = tostring(moneyType),
             amount = value,

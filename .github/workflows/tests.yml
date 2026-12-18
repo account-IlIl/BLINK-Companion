@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lua:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test deps
+        run: pip install lupa luaparser
+      - name: Lua syntax check
+        run: |
+          python - <<'EOF'
+          from luaparser import ast
+          for f in ("fxmanifest.lua", "config.lua", "server/framework.lua", "server/main.lua"):
+              ast.parse(open(f, encoding="utf-8").read())
+              print(f, "OK")
+          EOF
+      - name: Mock runtime tests
+        run: python tests/mock_runtime.py
