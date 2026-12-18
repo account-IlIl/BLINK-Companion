@@ -7,10 +7,17 @@ Config = {}
 -- review and never kicks or bans anybody on its own. Actions below are
 -- opt-in and off unless you explicitly enable them.
 
--- Random-ish suffix appended to every honeypot event name. CHANGE THIS per
--- server (longer = cheats that dump the resource have more to fingerprint,
--- and other servers' bypass lists won't match yours). 8-16 chars, [a-z0-9].
+-- Master suffix honeypot event names are derived from (per-event hashes, so
+-- no two honeypots share a visible suffix). CHANGE THIS per server, or leave
+-- the default and let AutoRandomizeSuffix generate a fresh one on every
+-- start. 8-16 chars, [a-z0-9].
 Config.EventSuffix = 'change-me-7f3a'
+Config.AutoRandomizeSuffix = true
+
+-- Name of the internal server event incidents are re-emitted on for other
+-- resources. Deliberately generic: this name is documented for integrators,
+-- keep it unbranded.
+Config.IncidentEventName = 'core:securityIncident'
 
 -- Log a honeypot hit at most once per player+event per this many seconds
 -- (menus often fire the same event in a loop). Incident is still counted.

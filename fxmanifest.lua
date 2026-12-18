@@ -1,9 +1,11 @@
 fx_version 'cerulean'
 game 'gta5'
 
-author 'ox0n'
-description 'Blink Companion by ox0n — server-side honeypot events, resource-stop alerts and session logging for FiveM anti-cheat correlation. Work in progress: results and functionality not guaranteed.'
-version '1.1.0'
+-- Deliberately neutral metadata: clients can query resource metadata, so
+-- nothing here should advertise what this resource does. Branding lives in
+-- the repo/README, not in fxmanifest.
+description 'Core session utilities.'
+version '1.2.0'
 
 server_scripts {
     'config.lua',

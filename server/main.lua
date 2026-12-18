@@ -20,6 +20,30 @@
 
 local RESOURCE_STARTED_AT = os.time()
 local SUFFIX = Config.EventSuffix or 'changeme'
+local suffixAutoRandomized = false
+if SUFFIX == 'change-me-7f3a' and Config.AutoRandomizeSuffix ~= false then
+    -- Fresh master suffix every start: dumped event names from a previous
+    -- session (or another server) never match this run.
+    local seed = ((os.time() % 1000003) * 7919 + math.floor((os.clock() % 1) * 100000)) % 2147483647
+    math.randomseed(seed)
+    local hex = '0123456789abcdef'
+    local gen = ''
+    for _ = 1, 12 do
+        local idx = math.random(1, 16)
+        gen = gen .. hex:sub(idx, idx)
+    end
+    SUFFIX = gen
+    suffixAutoRandomized = true
+end
+
+-- Per-event hash suffix (djb2 over base+master): every honeypot name looks
+-- like an unrelated gameplay event, none share a fingerprintable suffix.
+local function eventHash(base)
+    local h = 5381
+    local s = base .. ':' .. SUFFIX
+    for i = 1, #s do h = ((h * 33) + string.byte(s, i)) % 16777216 end
+    return ('%06x'):format(h)
+end
 
 local sessions = {}          -- [tostring(source)] = { joinedAt, name, license }
 local lastHoneypot = {}      -- ["<source>|<event>"] = os.time()
@@ -208,7 +232,8 @@ local function appendIncident(payload, opts)
     sendWebhook(payload)
 
     if Config.EmitIncidentEvent then
-        pcall(function() TriggerEvent('blink-companion:incident', payload) end)
+        local evName = Config.IncidentEventName or 'core:securityIncident'
+        pcall(function() TriggerEvent(evName, payload) end)
     end
     return payload
 end
@@ -233,17 +258,23 @@ local function takeAction(src)
 end
 
 -- ---------------------------------------------------------------- honeypots
+-- Deliberately boring names: plausible gameplay/economy events with a
+-- hashed suffix. No product branding, no "admin/sysop" giveaways, and no
+-- shared suffix pattern for a cheat dumping the resource to recognize.
 local HONEYPOT_BASES = {
-    'sysop:grantFunds', 'sysop:healSelf', 'sysop:revivePlayer', 'sysop:spawnVehicle',
-    'sysop:setGroup', 'sysop:setJob', 'sysop:addItem', 'sysop:removeItem',
-    'sysop:teleportTo', 'sysop:freezePlayer', 'sysop:killPlayer', 'sysop:giveCash',
-    'sysop:spawnPed', 'sysop:deleteVehicle',
-    'admin:grantCash', 'admin:healPlayer', 'admin:spawnVehicle', 'admin:teleportToPlayer',
-    'admin:setGroup', 'admin:addMoney',
+    'economy:adjustBalance', 'economy:transferFunds',
+    'inventory:grantItem', 'inventory:removeItem',
+    'jobs:setGrade', 'jobs:setJob',
+    'garage:spawnVehicle', 'garage:deleteVehicle',
+    'medical:treatPlayer', 'medical:revivePlayer',
+    'player:setGroup', 'player:healPlayer',
+    'player:teleportTo', 'player:freezePlayer',
+    'world:spawnPed', 'world:removeEntity',
+    'interaction:giveItem', 'interaction:giveCash',
 }
 
 for _, base in ipairs(HONEYPOT_BASES) do
-    local eventName = base .. ':' .. SUFFIX
+    local eventName = base .. ':' .. eventHash(base)
     RegisterNetEvent(eventName)
     AddEventHandler(eventName, function(...)
         local src = source
@@ -377,8 +408,41 @@ local function matchesWatchPattern(resourceName)
     return false
 end
 
+-- ------------------------------------------------------- self restart-gap
+-- A tiny state file lets the NEXT start tell "clean restart" apart from
+-- "this resource was stopped/crashed without stopping cleanly" (e.g. by an
+-- exploit in another resource). Best-effort: a hard crash looks identical,
+-- hence the wording below.
+local STATE_FILE = 'state.json'
+
+local function readState()
+    local raw = nil
+    local okRaw, loaded = pcall(LoadResourceFile, GetCurrentResourceName(), STATE_FILE)
+    if okRaw then raw = loaded end
+    if not raw then return nil end
+    local ok, decoded = pcall(json.decode, raw)
+    if ok and type(decoded) == 'table' then return decoded end
+    return nil
+end
+
+local function writeState(state)
+    pcall(function()
+        SaveResourceFile(GetCurrentResourceName(), STATE_FILE, json.encode(state))
+    end)
+end
+
 AddEventHandler('onResourceStop', function(resourceName)
     local now = os.time()
+    if resourceName == GetCurrentResourceName() then
+        local prev = readState()
+        writeState({
+            startedAt = prev and prev.startedAt or now,
+            stoppedAt = now,
+            cleanShutdown = true,
+            version = '1.2.0',
+        })
+        return
+    end
     stoppedResources[resourceName] = true
     if isWatchedExact(resourceName) then
         local startedAt = watchedStartedAt[resourceName]
@@ -416,11 +480,22 @@ AddEventHandler('onResourceStart', function(resourceName)
     local now = os.time()
     if resourceName == GetCurrentResourceName() then
         watchedStartedAt[resourceName] = now
-        print(('[blink-companion] started v1.1.0 (framework=%s, suffix=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
-            BlinkFramework and BlinkFramework.name or 'standalone', SUFFIX,
+        local prevState = readState()
+        writeState({ startedAt = now, cleanShutdown = false, version = '1.2.0' })
+        print(('[blink-companion] started v1.2.0 (framework=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
+            BlinkFramework and BlinkFramework.name or 'standalone',
             Config.HoneypotAction or 'log', #(Config.WatchedResources or {}), incidentFileName()))
-        if SUFFIX == 'change-me-7f3a' then
-            print('[blink-companion] WARNING: Config.EventSuffix is still the public default — change it per server (config.lua).')
+        if suffixAutoRandomized then
+            print('[blink-companion] EventSuffix left at default: auto-randomized for this run. Set Config.EventSuffix to pin stable names.')
+        end
+        if prevState and not prevState.cleanShutdown and prevState.startedAt and (now - tonumber(prevState.startedAt) or 0) > 120 then
+            appendIncident({
+                type = 'companion_restart_gap',
+                severity = 'medium',
+                previousStartedAt = tonumber(prevState.startedAt),
+                gapSeconds = now - tonumber(prevState.startedAt),
+                message = 'Companion restarted without a clean-stop record — it may have been stopped externally or the server crashed. Check what changed around that window.',
+            }, { downgradeIfTrusted = false })
         end
         return
     end
@@ -550,7 +625,7 @@ local function chatOrPrint(src, text)
     end
 end
 
-RegisterCommand('blinkstatus', function(src)
+RegisterCommand('sessionstatus', function(src)
     local active = 0
     for _ in pairs(sessions) do active = active + 1 end
     chatOrPrint(src, ('[blink-companion] framework=%s uptime=%ds incidents=%d (honeypots=%d) activeSessions=%d watched=%d file=%s'):format(
@@ -558,7 +633,7 @@ RegisterCommand('blinkstatus', function(src)
         counts.total, counts.honeypots or 0, active, #(Config.WatchedResources or {}), incidentFileName()))
 end, true)
 
-RegisterCommand('blinkrecent', function(src, args)
+RegisterCommand('sessionrecent', function(src, args)
     local n = tonumber(args and args[1]) or 5
     if n < 1 then n = 1 elseif n > 20 then n = 20 end
     local startIdx = math.max(1, #ring - n + 1)

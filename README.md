@@ -21,7 +21,8 @@ kicks or bans anybody unless you explicitly turn it on in the config.
 ## Features
 
 - **Honeypot events** — registers plausible admin/action event names
-  (`sysop:grantFunds:<your-suffix>`, `admin:addMoney:<your-suffix>`, …) that
+  (boring gameplay-sounding names like `economy:adjustBalance:<hash>`,
+  `garage:spawnVehicle:<hash>`, … — each with its own hashed suffix) that
   no legitimate client ever fires. Menus/executors that blindly call server
   events trip them; the incident records the player, framework job/group,
   configured identifiers, the (truncated) arguments, and the **invoking
@@ -73,20 +74,29 @@ never an error.
 
 ## Install
 
-1. Copy the `blink-companion` folder into your server's `resources/`
-   (e.g. `resources/[ox0n]/blink-companion`).
-2. Add to `server.cfg`:
+1. Copy the folder into your server's `resources/` **under a neutral name**
+   — e.g. rename `blink-companion` to `session-core` or `core-session`
+   (the release zip already uses `session-core`). Clients can enumerate
+   resource names, so an obvious name like `blink-companion` under an
+   `[ox0n]` folder is a billboard telling a cheater exactly what to look
+   for. The code uses `GetCurrentResourceName()` throughout and works
+   under any folder name; `ensure` lines must use the folder name you pick.
+2. Add to `server.cfg` (with your chosen folder name):
    ```
-   ensure blink-companion
+   ensure session-core
    ```
-3. Open `config.lua` and **change `Config.EventSuffix`** to your own random
-   8–16 character suffix. The honeypot event names are derived from it —
-   the public default is printed as a warning in the console until changed.
+3. Open `config.lua` and either **set your own `Config.EventSuffix`**
+   (8–16 chars) or leave the default — with `Config.AutoRandomizeSuffix`
+   on, a fresh master suffix is generated every start, so event names
+   dumped from a previous session never match the current run. Sanity
+   check after starting: the console prints one line confirming the
+   auto-randomized/pinned choice.
 4. Add your anti-cheat (and any other critical resource) to
    `Config.WatchedResources`.
-5. (Optional, for the `/blinkstatus` command in-game) grant the ACE:
+5. (Optional, for the `/sessionstatus` command in-game) grant the ACE:
    ```
-   add_ace group.admin blinkcompanion.status allow
+   add_ace group.admin command.sessionstatus allow
+   add_ace group.admin command.sessionrecent allow
    ```
 6. Restart the resource. Incidents are written to the server console and
    appended to daily `incidents-YYYY-MM-DD.jsonl` files in the resource
@@ -97,14 +107,14 @@ never an error.
 Every incident is one JSON line (schema v2) in a **daily** file —
 `incidents-YYYY-MM-DD.jsonl` (UTC) inside the resource folder — also
 printed to console, optionally posted to the webhook, retained in a
-last-100 in-memory ring for `/blinkrecent`, and re-emitted as the server
-event `blink-companion:incident` for other resources to consume. Appends
+last-100 in-memory ring for `/sessionrecent`, and re-emitted as the server
+event `core:securityIncident` for other resources to consume. Appends
 to a day's file stop once it exceeds `Config.MaxIncidentFileBytes`
 (default 1 MiB) so it can't grow forever — incidents still hit the
 console/webhook/ring. Example:
 
 ```json
-{"schema":2,"seq":41,"ts":1734528000,"tsIso":"2026-12-18T19:00:00Z","server":"FiveM server","type":"honeypot","severity":"high","source":7,"playerName":"TestPlayer","framework":"qbcore","job":"mechanic","identifiers":{"license":"abc123","discord":"999"},"event":"sysop:grantFunds:<your-suffix>","invokingResource":"some-menu-resource","argsPreview":"120000, someone","message":"Honeypot event fired by client (no legitimate resource fires this).","resource":"blink-companion"}
+{"schema":2,"seq":41,"ts":1734528000,"tsIso":"2026-12-18T19:00:00Z","server":"FiveM server","type":"honeypot","severity":"high","source":7,"playerName":"TestPlayer","framework":"qbcore","job":"mechanic","identifiers":{"license":"abc123","discord":"999"},"event":"economy:adjustBalance:a3f9c1","invokingResource":"some-menu-resource","argsPreview":"120000, someone","message":"Honeypot event fired by client (no legitimate resource fires this).","resource":"blink-companion"}
 ```
 
 Incident types: `honeypot`, `honeypot_burst`, `money_anomaly`,
@@ -114,11 +124,8 @@ Incident types: `honeypot`, `honeypot_burst`, `money_anomaly`,
 
 Staff commands (ACE-restricted, in-game or server console):
 
-- `/blinkstatus` — framework, uptime, incident counts, active sessions
-- `/blinkrecent [n]` — last *n* incidents (default 5, max 20) from the ring
-
-Grant in-game access with `add_ace group.admin blinkcompanion.status allow`
-(same ACE covers both commands).
+- `/sessionstatus` — framework, uptime, incident counts, active sessions
+- `/sessionrecent [n]` — last *n* incidents (default 5, max 20) from the ring
 
 ## Config keys
 
@@ -146,7 +153,9 @@ Grant in-game access with `add_ace group.admin blinkcompanion.status allow`
 | `Config.TrustedGroups` | `{god, admin, superadmin}` | Framework groups downgraded to trusted |
 | `Config.TrustedIdentifiers` | `{}` | `kind:value` identifiers downgraded to trusted |
 | `Config.WatchNamePatterns` | `{anticheat, anti-cheat, ac-resource}` | Name substrings watched at info level |
-| `Config.EmitIncidentEvent` | `true` | Re-emit incidents as `blink-companion:incident` |
+| `Config.EmitIncidentEvent` | `true` | Re-emit incidents as `core:securityIncident` |
+| `Config.IncidentEventName` | `'core:securityIncident'` | Name of that integration event |
+| `Config.AutoRandomizeSuffix` | `true` | Generate a fresh master suffix when `EventSuffix` is left at its default |
 
 ## Honest limitations
 
@@ -157,7 +166,12 @@ Grant in-game access with `add_ace group.admin blinkcompanion.status allow`
 - **Client-visible resources can be fingerprinted.** Honeypots catch
   generic menus and executors that fire events blindly or probe dumped
   event lists; a targeted bypass that reads your config/suffix can avoid
-  them. Per-server suffixes raise the cost.
+  them. Per-server suffixes raise the cost. Stealth is mitigation, not
+  invisibility: resource *names* are always enumerable by clients, which
+  is why the install guidance renames the folder, `fxmanifest.lua` carries
+  neutral metadata, honeypot names are hashed per-event, and staff
+  commands/events use generic names. If the resource is stopped anyway,
+  the next start logs a `companion_restart_gap` incident.
 - **Log-only is a deliberate default.** A honeypot hit is strong evidence,
   but staff should still corroborate (Blink scan, context, invoking
   resource) before enforcing. Blink Companion evidence is for review,
@@ -171,12 +185,12 @@ Grant in-game access with `add_ace group.admin blinkcompanion.status allow`
 During a screenshare check: run the player through
 [Blink](https://github.com/account-IlIl/BLINK) (its built-in **Staff Guide**
 page has the player-facing instructions), then cross-check the
-`incidents.jsonl` timestamps/identifiers from Blink Companion against the
+daily `incidents-*.jsonl` timestamps/identifiers from Blink Companion against the
 Blink report timeline. A resource-stop or honeypot hit inside the same
 window as a Blink detection is corroboration from two independent sides.
 Other server resources can also subscribe to every incident via the
-`blink-companion:incident` server event (disable with
-`Config.EmitIncidentEvent = false`).
+`core:securityIncident` server event (rename with
+`Config.IncidentEventName`, disable with `Config.EmitIncidentEvent = false`).
 
 ## Support
 
