@@ -118,4 +118,10 @@ AddEventHandler('onResourceStart', function(resourceName)
     end
 end)
 
+AddEventHandler('onResourceStop', function(resourceName)
+    if resourceName == 'es_extended' or resourceName == 'qb-core' or resourceName == 'qbx_core' then
+        F.detect()
+    end
+end)
+
 F.detect()

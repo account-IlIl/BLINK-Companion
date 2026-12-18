@@ -57,6 +57,7 @@ local licenseToSource = {}   -- license value -> tostring(source)
 local lastNameByLicense = {} -- license value -> player name
 local joinTimes = {}         -- license value -> {{t=,},...}
 local reconnectLoggedAt = {} -- license value -> os.time()
+local licenseMetaCount = 0   -- bounded-history guard (see playerConnecting)
 local watchedStartedAt = {}  -- resource name -> os.time()
 local watchedStopTimes = {}  -- resource name -> {{t=,},...}
 local stoppedResources = {}  -- resource name -> true
@@ -76,12 +77,16 @@ local function incidentFileName()
     return ('incidents-%s.jsonl'):format(os.date('!%Y-%m-%d'))
 end
 
-local function collectIdentifiers(src)
+-- typesOverride: internal tracking (duplicate-session detection) uses the
+-- license identifier regardless of what is written to logs, so owners who
+-- exclude 'license' from Config.LogIdentifierTypes keep the detection
+-- without logging the value.
+local function collectIdentifiers(src, typesOverride)
     local out = {}
     local ok, ids = pcall(GetPlayerIdentifiers, src)
     if not ok or type(ids) ~= 'table' then return out end
     local wanted = {}
-    for _, t in ipairs(Config.LogIdentifierTypes or {}) do wanted[t] = true end
+    for _, t in ipairs(typesOverride or Config.LogIdentifierTypes or {}) do wanted[t] = true end
     for _, id in ipairs(ids) do
         local kind, value = tostring(id):match('^([^:]+):(.+)$')
         if kind and wanted[kind] then out[kind] = value end
@@ -113,13 +118,22 @@ end
 local DOWNGRADE = { critical = 'medium', high = 'info', medium = 'info' }
 
 -- Append {t=now, v=value} to a per-key time queue, prune outside the window,
--- return the queue. Lazy pruning only runs when the key is touched.
+-- return the queue. Lazy pruning only runs when the key is touched. The hard
+-- cap keeps a client spamming an event from growing the queue without bound
+-- inside the window.
 local function pushWindow(map, key, value, now, windowSeconds)
     local q = map[key]
     if not q then q = {} map[key] = q end
     q[#q + 1] = { t = now, v = value }
     while q[1] and (now - q[1].t) > windowSeconds do table.remove(q, 1) end
+    while #q > 500 do table.remove(q, 1) end
     return q
+end
+
+-- Strip control bytes (newlines etc.) from anything player-controlled going
+-- to the console, so a crafted player name cannot forge log lines.
+local function cleanText(s)
+    return (tostring(s):gsub('[%z\1-\31\127]', '?'))
 end
 
 local function windowSum(q)
@@ -182,8 +196,12 @@ local function sendWebhook(payload)
         },
     }
     if content then body.content = content end
-    pcall(PerformHttpRequest, Config.WebhookUrl, function() end, 'POST',
-        json.encode(body), { ['Content-Type'] = 'application/json' })
+    -- Encode INSIDE the pcall: pcall evaluates its arguments first, so an
+    -- encoding failure there would otherwise escape.
+    pcall(function()
+        PerformHttpRequest(Config.WebhookUrl, function() end, 'POST',
+            json.encode(body), { ['Content-Type'] = 'application/json' })
+    end)
 end
 
 local function appendIncident(payload, opts)
@@ -214,14 +232,25 @@ local function appendIncident(payload, opts)
     ring[#ring + 1] = payload
     if #ring > 100 then table.remove(ring, 1) end
 
-    local fwText = payload.framework and (' framework=' .. payload.framework .. (payload.job and ('/' .. payload.job) or '')) or ''
+    local fwText = payload.framework and (' framework=' .. cleanText(payload.framework) .. (payload.job and ('/' .. cleanText(payload.job)) or '')) or ''
     print(('[blink-companion][%s] %s%s | player=%s (id %s) resource=%s event=%s'):format(
-        string.upper(payload.severity or 'info'), payload.type, fwText, payload.playerName or '?',
-        tostring(payload.source), tostring(payload.invokingResource or payload.resourceName or payload.resource or '-'),
-        tostring(payload.event or '-')))
+        string.upper(payload.severity or 'info'), payload.type, fwText, cleanText(payload.playerName or '?'),
+        tostring(payload.source), cleanText(payload.invokingResource or payload.resourceName or payload.resource or '-'),
+        cleanText(payload.event or '-')))
 
-    local line = json.encode(payload)
+    local okLine, line = pcall(json.encode, payload)
+    if not okLine then
+        -- Never let an exotic payload (inf/NaN numbers, cycles via a future
+        -- field) kill the handler: fall back to a minimal safe record.
+        local okFallback, fallback = pcall(json.encode, {
+            schema = 2, seq = seq, ts = payload.ts, tsIso = payload.tsIso,
+            type = payload.type, severity = payload.severity,
+            message = 'incident payload failed JSON encoding; see console line above',
+        })
+        line = okFallback and fallback or nil
+    end
     pcall(function()
+        if not line then return end
         local fname = incidentFileName()
         local existing = LoadResourceFile(GetCurrentResourceName(), fname) or ''
         if #existing <= (Config.MaxIncidentFileBytes or 1048576) then
@@ -336,6 +365,9 @@ local function onMoneyChange(srcArg, moneyType, amount, reason)
     local src = (globalSrc and globalSrc > 0) and globalSrc or argSrc
     if not src or not playerNameOf(src) then return end
     local value = tonumber(amount) or 0
+    -- Reject NaN (comparisons are all false, would poison window sums and
+    -- JSON) and infinities a client can smuggle in a msgpack double.
+    if value ~= value or value == math.huge or value == -math.huge then return end
     if value <= 0 then return end
     local now = os.time()
     local srcKey = tostring(src)
@@ -503,12 +535,13 @@ AddEventHandler('onResourceStart', function(resourceName)
         if suffixAutoRandomized then
             print('[blink-companion] EventSuffix left at default: auto-randomized for this run. Set Config.EventSuffix to pin stable names.')
         end
-        if prevState and not prevState.cleanShutdown and prevState.startedAt and (now - tonumber(prevState.startedAt) or 0) > 120 then
+        local prevStartedAt = prevState and tonumber(prevState.startedAt) or nil
+        if prevState and not prevState.cleanShutdown and prevStartedAt and (now - prevStartedAt) > 120 then
             appendIncident({
                 type = 'companion_restart_gap',
                 severity = 'medium',
-                previousStartedAt = tonumber(prevState.startedAt),
-                gapSeconds = now - tonumber(prevState.startedAt),
+                previousStartedAt = prevStartedAt,
+                gapSeconds = now - prevStartedAt,
                 message = 'Companion restarted without a clean-stop record — it may have been stopped externally or the server crashed. Check what changed around that window.',
             }, { downgradeIfTrusted = false })
         end
@@ -544,10 +577,23 @@ AddEventHandler('playerConnecting', function(playerName)
     local srcKey = tostring(src)
     local now = os.time()
     local identifiers = collectIdentifiers(src)
-    local license = identifiers.license
+    local license = collectIdentifiers(src, { 'license' }).license
     sessions[srcKey] = { joinedAt = now, name = playerName, license = license }
 
     if license then
+        -- Bound the forever-growing per-license history maps: on a public
+        -- server every unique license would otherwise accumulate forever.
+        -- Past 10k known licenses, forget rename/reconnect history (live
+        -- duplicate-session tracking in licenseToSource is unaffected).
+        if not lastNameByLicense[license] then
+            licenseMetaCount = licenseMetaCount + 1
+            if licenseMetaCount > 10000 then
+                lastNameByLicense = {}
+                joinTimes = {}
+                reconnectLoggedAt = {}
+                licenseMetaCount = 1
+            end
+        end
         -- Duplicate live session on the same primary identifier.
         if Config.DuplicateSessionCheck and licenseToSource[license] and licenseToSource[license] ~= srcKey then
             appendIncident({
@@ -607,17 +653,38 @@ AddEventHandler('playerConnecting', function(playerName)
     end
 end)
 
+-- Per-source state cleanup so long-running servers don't accumulate stale
+-- entries for every player id that ever connected.
+local function cleanupSourceState(srcKey)
+    honeypotHits[srcKey] = nil
+    burstLoggedAt[srcKey] = nil
+    moneyWindows[srcKey] = nil
+    vehicleWindows[srcKey] = nil
+    vehicleLoggedAt[srcKey] = nil
+    for _, base in ipairs(HONEYPOT_BASES) do
+        lastHoneypot[srcKey .. '|' .. base .. ':' .. eventHash(base)] = nil
+    end
+    for k in pairs(moneyLoggedAt) do
+        if k:sub(1, #srcKey + 1) == srcKey .. '|' then moneyLoggedAt[k] = nil end
+    end
+end
+
 AddEventHandler('playerDropped', function(reason)
     local src = source
     local srcKey = tostring(src)
     local session = sessions[srcKey]
     sessions[srcKey] = nil
+    cleanupSourceState(srcKey)
     if session and session.license and licenseToSource[session.license] == srcKey then
         licenseToSource[session.license] = nil
     end
     if Config.LogSessions then
         local identifiers = collectIdentifiers(src)
-        if session and session.license and not identifiers.license then
+        local logsLicense = false
+        for _, t in ipairs(Config.LogIdentifierTypes or {}) do
+            if t == 'license' then logsLicense = true end
+        end
+        if logsLicense and session and session.license and not identifiers.license then
             identifiers.license = session.license
         end
         appendIncident({

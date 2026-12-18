@@ -151,8 +151,11 @@ check('"type": "session_drop"' in content(), "drop logged")
 C.WatchedResources = lua.table_from({"screenshot-basic"})
 lua.globals().Config.WatchedResources = C.WatchedResources
 for _ in range(3):
-    handlers["onResourceStop"][0]("screenshot-basic")
-    handlers["onResourceStart"][0]("screenshot-basic")
+    # Fire ALL handlers like FiveM does (framework.lua registers its own too).
+    for _fn in handlers["onResourceStop"]:
+        _fn("screenshot-basic")
+    for _fn in handlers["onResourceStart"]:
+        _fn("screenshot-basic")
 check('"type": "resource_stop_loop"' in content(), "stop loop flagged")
 
 # sessionstatus / sessionrecent (generic command names)
