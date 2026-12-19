@@ -45,6 +45,19 @@ Config.WatchedResources = {
 -- Blink client-side scan. Remove entries you don't need.
 Config.LogIdentifierTypes = { 'license', 'discord' }
 
+-- Player IP addresses: collected into local incidents when true (the server
+-- already sees these via txAdmin; this just records them alongside).
+Config.LogIpAddresses = true
+
+-- Also include the IP in Discord webhook embeds. IPs are personal data —
+-- only enable this with a private, staff-only logs channel.
+Config.DiscordSendIp = true
+
+-- Alt-account linkage: flag when a license connects from an IP (or Discord
+-- id) previously tied to a DIFFERENT license. Tracked internally even if
+-- 'license' is excluded from logged identifiers above.
+Config.AltDetection = true
+
 -- Also write session join/drop records (not just honeypots)?
 Config.LogSessions = true
 

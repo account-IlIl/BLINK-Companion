@@ -58,6 +58,9 @@ local lastNameByLicense = {} -- license value -> player name
 local joinTimes = {}         -- license value -> {{t=,},...}
 local reconnectLoggedAt = {} -- license value -> os.time()
 local licenseMetaCount = 0   -- bounded-history guard (see playerConnecting)
+local ipLicenses = {}        -- ip -> { [license] = { lastSeen, name } }
+local discordLicenses = {}   -- discord id value -> { [license] = true }
+local ipMetaCount = 0        -- bounded-history guard for the ip maps
 local watchedStartedAt = {}  -- resource name -> os.time()
 local watchedStopTimes = {}  -- resource name -> {{t=,},...}
 local stoppedResources = {}  -- resource name -> true
@@ -92,6 +95,22 @@ local function collectIdentifiers(src, typesOverride)
         if kind and wanted[kind] then out[kind] = value end
     end
     return out
+end
+
+local function getPlayerIp(src)
+    local ok, endpoint = pcall(GetPlayerEndpoint, src)
+    if not ok or not endpoint then return nil end
+    endpoint = tostring(endpoint)
+    -- Strip the port: "1.2.3.4:30120" (or "[ipv6]:30120") -> address only.
+    local ip = endpoint:match('^(.*):%d+$')
+    return ip or endpoint
+end
+
+local function logsLicenseId()
+    for _, t in ipairs(Config.LogIdentifierTypes or {}) do
+        if t == 'license' then return true end
+    end
+    return false
 end
 
 local function isTrusted(payload)
@@ -179,6 +198,12 @@ local function sendWebhook(payload)
     if payload.argsPreview and payload.argsPreview ~= '' then
         fields[#fields + 1] = { name = 'Arguments', value = truncate(payload.argsPreview, 400), inline = false }
     end
+    if payload.ip and Config.DiscordSendIp then
+        fields[#fields + 1] = { name = 'IP address', value = truncate(payload.ip, 100), inline = true }
+    end
+    if type(payload.otherLicenses) == 'table' and #payload.otherLicenses > 0 then
+        fields[#fields + 1] = { name = 'Linked licenses (alts)', value = truncate(table.concat(payload.otherLicenses, ', '), 400), inline = false }
+    end
     local content = nil
     if payload.severity == 'critical' and Config.WebhookMentionRoleId and Config.WebhookMentionRoleId ~= '' then
         content = ('<@&%s>'):format(Config.WebhookMentionRoleId)
@@ -221,6 +246,10 @@ local function appendIncident(payload, opts)
         payload.frameworkGroup = fw.group
     end
 
+    if payload.source ~= nil and Config.LogIpAddresses and not payload.ip then
+        payload.ip = getPlayerIp(payload.source)
+    end
+
     if opts.downgradeIfTrusted ~= false and isTrusted(payload) and DOWNGRADE[payload.severity] then
         payload.severity = DOWNGRADE[payload.severity]
         payload.trusted = true
@@ -233,9 +262,10 @@ local function appendIncident(payload, opts)
     if #ring > 100 then table.remove(ring, 1) end
 
     local fwText = payload.framework and (' framework=' .. cleanText(payload.framework) .. (payload.job and ('/' .. cleanText(payload.job)) or '')) or ''
-    print(('[blink-companion][%s] %s%s | player=%s (id %s) resource=%s event=%s'):format(
+    print(('[blink-companion][%s] %s%s | player=%s (id %s) ip=%s resource=%s event=%s'):format(
         string.upper(payload.severity or 'info'), payload.type, fwText, cleanText(payload.playerName or '?'),
-        tostring(payload.source), cleanText(payload.invokingResource or payload.resourceName or payload.resource or '-'),
+        tostring(payload.source), cleanText(payload.ip or '-'),
+        cleanText(payload.invokingResource or payload.resourceName or payload.resource or '-'),
         cleanText(payload.event or '-')))
 
     local okLine, line = pcall(json.encode, payload)
@@ -486,7 +516,7 @@ AddEventHandler('onResourceStop', function(resourceName)
             startedAt = prev and prev.startedAt or now,
             stoppedAt = now,
             cleanShutdown = true,
-            version = '1.2.0',
+            version = '1.3.0',
         })
         return
     end
@@ -529,7 +559,7 @@ AddEventHandler('onResourceStart', function(resourceName)
         watchedStartedAt[resourceName] = now
         local prevState = readState()
         writeState({ startedAt = now, cleanShutdown = false, version = '1.2.0' })
-        print(('[blink-companion] started v1.2.0 (framework=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
+        print(('[blink-companion] started v1.3.0 (framework=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
             BlinkFramework and BlinkFramework.name or 'standalone',
             Config.HoneypotAction or 'log', #(Config.WatchedResources or {}), incidentFileName()))
         if suffixAutoRandomized then
@@ -594,6 +624,77 @@ AddEventHandler('playerConnecting', function(playerName)
                 licenseMetaCount = 1
             end
         end
+        -- Alt-account linkage: same IP (or same Discord id) previously tied
+        -- to a DIFFERENT license. Household/shared IPs exist, hence medium
+        -- + staff corroboration, never an auto-action. Pairings are recorded
+        -- AFTER the checks so a first-ever join never flags itself. The
+        -- other licenses are only written into the incident when 'license'
+        -- is in Config.LogIdentifierTypes (internal tracking is unaffected).
+        local ip = getPlayerIp(src)
+        local discordVal = collectIdentifiers(src, { 'discord' }).discord
+        if ip and not ipLicenses[ip] then
+            ipMetaCount = ipMetaCount + 1
+            if ipMetaCount > 5000 then
+                ipLicenses = {}
+                discordLicenses = {}
+                ipMetaCount = 1
+            end
+        end
+        if Config.AltDetection ~= false then
+            local function otherLicenses(map, key)
+                local out, names = {}, {}
+                local rec = key and map[key] or nil
+                if rec then
+                    for lic in pairs(rec) do
+                        if lic ~= license then
+                            out[#out + 1] = lic
+                            if lastNameByLicense[lic] then names[#names + 1] = lastNameByLicense[lic] end
+                        end
+                    end
+                end
+                return out, names
+            end
+            if ip then
+                local others, names = otherLicenses(ipLicenses, ip)
+                if #others > 0 then
+                    appendIncident({
+                        type = 'alt_ip_shared',
+                        severity = 'medium',
+                        source = src,
+                        playerName = playerName,
+                        identifiers = identifiers,
+                        ip = Config.LogIpAddresses and ip or nil,
+                        otherLicenses = logsLicenseId() and others or nil,
+                        otherNames = #names > 0 and names or nil,
+                        message = 'Connection IP was previously used by a different license (possible alt account — shared/household IPs exist, corroborate).',
+                    })
+                end
+            end
+            if discordVal then
+                local others, names = otherLicenses(discordLicenses, discordVal)
+                if #others > 0 then
+                    appendIncident({
+                        type = 'alt_discord_shared',
+                        severity = 'medium',
+                        source = src,
+                        playerName = playerName,
+                        identifiers = identifiers,
+                        otherLicenses = logsLicenseId() and others or nil,
+                        otherNames = #names > 0 and names or nil,
+                        message = 'Discord identifier was previously used by a different license (possible alt account — corroborate).',
+                    })
+                end
+            end
+        end
+        if ip then
+            if not ipLicenses[ip] then ipLicenses[ip] = {} end
+            ipLicenses[ip][license] = { lastSeen = now, name = playerName }
+        end
+        if discordVal then
+            if not discordLicenses[discordVal] then discordLicenses[discordVal] = {} end
+            discordLicenses[discordVal][license] = true
+        end
+
         -- Duplicate live session on the same primary identifier.
         if Config.DuplicateSessionCheck and licenseToSource[license] and licenseToSource[license] ~= srcKey then
             appendIncident({

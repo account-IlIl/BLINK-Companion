@@ -47,6 +47,13 @@ kicks or bans anybody unless you explicitly turn it on in the config.
   and license renames — with the identifiers you configure (default:
   `license` + `discord`). Timestamps line up with Blink's client-side
   timeline (Prefetch/BAM/crash-dump times) when staff rebuild an incident.
+- **IP + alt-account linkage** — incidents record the player's IP
+  (port stripped), and a connecting license that shares an IP — or a
+  Discord id — with a *different* license logs an `alt_ip_shared` /
+  `alt_discord_shared` incident naming the linked licenses. Household and
+  shared IPs exist, so these are medium-severity leads to corroborate,
+  never auto-actions. Discord embeds include the IP only when
+  `Config.DiscordSendIp` is on — keep that channel staff-private.
 - **Trusted-staff downgrading** — incidents from trusted framework groups,
   trusted identifiers, or trusted invoking resources are downgraded a
   severity notch (still logged), so staff testing doesn't bury real hits.
@@ -121,7 +128,8 @@ console/webhook/ring. Example:
 Incident types: `honeypot`, `honeypot_burst`, `money_anomaly`,
 `vehicle_burst`, `resource_stop`, `resource_start`, `resource_stop_loop`,
 `duplicate_session`, `reconnect_loop`, `session_rename`, `session_join`,
-`session_drop`.
+`session_drop`, `alt_ip_shared`, `alt_discord_shared`,
+`companion_restart_gap`.
 
 ## Discord logs (webhook)
 
@@ -182,6 +190,9 @@ Staff commands (ACE-restricted, in-game or server console):
 | `Config.HoneypotThrottleSeconds` | `10` | Min seconds between logged repeats of the same event per player |
 | `Config.WatchedResources` | `{}` | Resources whose stop/start alerts you |
 | `Config.LogIdentifierTypes` | `{license, discord}` | Identifier types written to incidents. Keep minimal. |
+| `Config.LogIpAddresses` | `true` | Record player IP (port stripped) in local incidents |
+| `Config.DiscordSendIp` | `true` | Include IP in Discord embeds — staff-private channel only |
+| `Config.AltDetection` | `true` | Shared-IP / shared-Discord alt-account linkage incidents |
 | `Config.LogSessions` | `true` | Join/drop session records |
 | `Config.WebhookUrl` | `''` | Discord webhook, empty = off |
 | `Config.WebhookMentionRoleId` | `''` | Role @mentioned on critical incidents |
@@ -221,9 +232,11 @@ Staff commands (ACE-restricted, in-game or server console):
   but staff should still corroborate (Blink scan, context, invoking
   resource) before enforcing. Blink Companion evidence is for review,
   never automatic bans.
-- **Privacy:** only the identifiers you configure are logged. This resource
-  never reads chat, messages, or anything beyond session identifiers and
-  the events above.
+- **Privacy:** only the identifiers you configure are logged, plus the
+  player IP when `Config.LogIpAddresses` is on (IP addresses are personal
+  data in many jurisdictions — keep the Discord logs channel staff-only,
+  set `Config.DiscordSendIp = false` to keep IPs off Discord, and erase
+  incident files on request). This resource never reads chat or messages.
 
 ## Pairing with Blink
 

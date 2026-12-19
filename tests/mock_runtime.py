@@ -23,15 +23,29 @@ lua.globals().SaveResourceFile = lambda res, fname, content: files.update({fname
 lua.globals().LoadResourceFile = lambda res, fname: files.get(fname)
 lua.globals().GetCurrentResourceName = lambda: "blink-companion"
 lua.globals().GetPlayerName = lambda src: "TestPlayer" if src else None
+_IDS = {
+    41: ["license:licA", "discord:111"],
+    42: ["license:licB", "discord:222"],
+    43: ["license:licA", "discord:111"],
+}
 lua.globals().GetPlayerIdentifiers = lambda src: lua.table_from(
-    ["license:abc123", "discord:999", "steam:1100001", "ip:1.2.3.4"])
+    _IDS.get(src, ["license:abc123", "discord:999", "steam:1100001", "ip:1.2.3.4"]))
+_ENDPOINTS = {21: "192.0.2.55:30120", 22: "192.0.2.55:30120",
+              41: "203.0.113.7:30120", 42: "203.0.113.7:30120", 43: "198.51.100.9:30120"}
+lua.globals().GetPlayerEndpoint = lambda src: _ENDPOINTS.get(src, "203.0.113.7:30120")
+webhook_bodies = []
+
+
+def _capture_webhook(*args):
+    if len(args) > 3:
+        webhook_bodies.append(args[3])
 lua.globals().GetInvokingResource = lambda: "some-menu-resource"
 lua.globals().GetResourceState = lambda name: "stopped"
 lua.globals().GetEntityType = lambda entity: 2
 lua.globals().DropPlayer = lambda src, reason: printed.append(f"KICK {src} {reason}")
 lua.globals().RegisterCommand = lambda name, fn, restricted: commands.update({name: fn})
 lua.globals().TriggerClientEvent = lambda *a: None
-lua.globals().PerformHttpRequest = lambda *a: None
+lua.globals().PerformHttpRequest = _capture_webhook
 lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
 
 
@@ -164,6 +178,30 @@ commands["sessionstatus"](0)
 check("framework=standalone" in lua.globals()._printed_text(), "sessionstatus reports framework")
 commands["sessionrecent"](0, lua.table_from(["3"]))
 check("#" in lua.globals()._printed_text(), "blinkrecent prints incidents")
+
+# alt linkage: licB on licA's IP flags; licA on a fresh IP does not
+C.WebhookUrl = "https://discord.test/hook"
+lua.globals().source = 41
+handlers["playerConnecting"][0]("AliceA")
+check(content().count("alt_ip_shared") == 0, "first license on IP does not flag alt")
+lua.globals().source = 42
+handlers["playerConnecting"][0]("BobB")
+check(content().count("alt_ip_shared") == 1, "different license on same IP flags alt")
+check("licA" in content(), "alt incident names linked license")
+check('"ip": "203.0.113.7"' in content(), "incident ip recorded without port")
+check(any("203.0.113.7" in (b or "") for b in webhook_bodies), "discord embed includes IP")
+check(any("licA" in (b or "") for b in webhook_bodies), "discord embed lists linked license")
+lua.globals().source = 43
+handlers["playerConnecting"][0]("AliceA")
+check(content().count("alt_ip_shared") == 1, "known license on new IP does not flag alt")
+
+# DiscordSendIp=false: local incidents keep ip, webhook bodies do not
+C.DiscordSendIp = False
+webhook_bodies.clear()
+lua.globals().source = 7
+handlers[ev("medical:treatPlayer")][0]()
+check(any("203.0.113.7" not in (b or "") for b in webhook_bodies), "DiscordSendIp=false omits IP from embeds")
+C.DiscordSendIp = True
 
 # trusted downgrade: honeypot from trusted license becomes info severity
 C.TrustedIdentifiers = lua.table_from(["license:abc123"])
