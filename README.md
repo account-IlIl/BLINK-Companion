@@ -43,11 +43,11 @@ kicks or bans anybody unless you explicitly turn it on in the config.
   to list. Note: a resource cannot reliably report its *own* stop, and
   planned restarts look the same as malicious ones — check context.
 - **Session intelligence** — tracking starts at `playerJoining` (real
-  player id); join-related incidents are queued and flushed once the
-  framework reports the player fully loaded (`QBCore:Server:OnPlayerLoaded`,
-  `qbx_core:server:onPlayerLoaded`, `esx:playerLoaded` — plus economy
-  polls at 15s/30s/1m/2m/5m/10m as a safety net when that event is missed
-  or login takes a while), so
+  player id); join-related incidents are queued and flushed by economy
+  polls (5s/15s/30s/1m/2m/5m/10m) as soon as the framework player object
+  exists — deliberately poll-based, since listening on framework
+  player-loaded events logs "was not safe for net" warnings in the
+  console — so
   join embeds carry the real id and economy snapshot instead of the
   temporary connecting id with an empty player object. Join/drop with
   duration, **duplicate-license

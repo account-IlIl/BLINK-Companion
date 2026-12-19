@@ -1174,9 +1174,9 @@ end)
 -- Tracking starts at playerJoining (real player id). playerConnecting only
 -- has a temporary id and no framework player object yet, which used to make
 -- join embeds carry a bogus id and no economy data. Join-related incidents
--- are QUEUED and flushed once the framework reports the player fully loaded
--- (QB/Qbox OnPlayerLoaded, ESX playerLoaded) so embeds include the economy
--- snapshot; standalone flushes immediately, others fall back after 15s.
+-- are QUEUED and flushed by the economy polls below once the player object
+-- exists, so embeds include the economy snapshot; standalone flushes
+-- immediately, framework servers flush at the first ready poll (5s-10m).
 local pendingJoins = {}
 local joinQueue = nil
 
@@ -1199,20 +1199,15 @@ local function flushPendingJoin(srcKey)
     end
 end
 
-local function onPlayerFullyLoaded(srcArg)
-    local src = tonumber(srcArg) or tonumber(source)
-    if not src then return end
-    if Config.EconomyInLogs then pcall(refreshEconomySnapshot, src) end
-    flushPendingJoin(tostring(src))
-end
-
--- Poll-based safety net: if the framework's loaded event never arrives (or
--- login/character selection takes minutes), queued join incidents flush at
--- the first poll where the player object actually exists (citizenid/cash
--- present), and at the latest after 10 minutes. Polls also keep the
--- vehicles/properties snapshot fresh for later incidents while the
--- player stays connected.
-local ECONOMY_POLL_OFFSETS = { 15, 30, 60, 120, 300, 600 }
+-- NOTE: no framework player-loaded event handlers here. Listening on
+-- QBCore/Qbox/ESX loaded events makes FiveM log "event ... was not safe
+-- for net" (and registering them for net would let clients spoof a flush).
+-- The polls below detect the player object directly, core-agnostically.
+-- Queued join incidents flush at the first poll where the player object
+-- actually exists (citizenid/cash present), and at the latest after
+-- 10 minutes. Polls also keep the vehicles/properties snapshot fresh for
+-- later incidents while the player stays connected.
+local ECONOMY_POLL_OFFSETS = { 5, 15, 30, 60, 120, 300, 600 }
 local scheduleEconomyPoll
 scheduleEconomyPoll = function(srcKey, idx)
     local session = sessions[srcKey]
@@ -1234,10 +1229,6 @@ scheduleEconomyPoll = function(srcKey, idx)
         if sessions[srcKey] then scheduleEconomyPoll(srcKey, idx + 1) end
     end)
 end
-
-AddEventHandler('QBCore:Server:OnPlayerLoaded', function(srcArg) onPlayerFullyLoaded(srcArg) end)
-AddEventHandler('qbx_core:server:onPlayerLoaded', function(srcArg) onPlayerFullyLoaded(srcArg) end)
-AddEventHandler('esx:playerLoaded', function(playerId) onPlayerFullyLoaded(playerId) end)
 
 local function handlePlayerJoining(playerName)
     local src = source
