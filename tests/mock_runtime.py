@@ -192,6 +192,10 @@ C.WebhookUrl = "https://discord.test/hook"
 lua.globals().source = 41
 handlers["playerConnecting"][0]("AliceA")
 check(content().count("alt_ip_shared") == 0, "first license on IP does not flag alt")
+_join_body = webhook_bodies[-1] if webhook_bodies else ""
+check("Player joined" in _join_body, "discord title humanized (Player joined)")
+check("License: `licA`" in _join_body, "identifiers formatted with labels/code ticks")
+check('"name": "Event"' not in _join_body, "no placeholder Event field on session embed")
 lua.globals().source = 42
 handlers["playerConnecting"][0]("BobB")
 check(content().count("alt_ip_shared") == 1, "different license on same IP flags alt")
@@ -202,6 +206,9 @@ check(any("licA" in (b or "") for b in webhook_bodies), "discord embed lists lin
 lua.globals().source = 43
 handlers["playerConnecting"][0]("AliceA")
 check(content().count("alt_ip_shared") == 1, "known license on new IP does not flag alt")
+handlers["playerDropped"][0]("left")
+_drop_body = webhook_bodies[-1] if webhook_bodies else ""
+check("Player left" in _drop_body and "Session duration" in _drop_body, "drop embed shows human title + duration")
 
 # DiscordSendIp=false: local incidents keep ip, webhook bodies do not
 C.DiscordSendIp = False

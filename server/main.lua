@@ -179,44 +179,148 @@ end
 
 -- ------------------------------------------------------------------- output
 local WEBHOOK_COLORS = { info = 5793266, medium = 16098851, high = 15158332, critical = 10038562 }
+local SEVERITY_EMOJI = { info = '🔵', medium = '🟠', high = '🔴', critical = '🚨' }
+local TYPE_TITLES = {
+    honeypot = 'Honeypot triggered',
+    honeypot_burst = 'Honeypot burst',
+    money_anomaly = 'Money anomaly',
+    vehicle_burst = 'Vehicle spawn burst',
+    resource_stop = 'Resource stopped',
+    resource_start = 'Resource started',
+    resource_stop_loop = 'Resource stop-start loop',
+    duplicate_session = 'Duplicate session',
+    reconnect_loop = 'Reconnect loop',
+    session_rename = 'License name changed',
+    session_join = 'Player joined',
+    session_drop = 'Player left',
+    alt_ip_shared = 'Possible alt — shared IP',
+    alt_discord_shared = 'Possible alt — shared Discord',
+    companion_restart_gap = 'Companion restarted unexpectedly',
+}
+
+local function humanTitle(payload)
+    local title = TYPE_TITLES[payload.type]
+    if not title then
+        title = tostring(payload.type or 'incident'):gsub('_', ' ')
+        title = title:sub(1, 1):upper() .. title:sub(2)
+    end
+    return (SEVERITY_EMOJI[payload.severity] or '🔵') .. ' ' .. title
+end
+
+local function formatDuration(sec)
+    sec = math.floor(tonumber(sec) or 0)
+    if sec < 60 then return sec .. 's' end
+    local m = math.floor(sec / 60)
+    if m < 60 then return m .. 'm ' .. (sec % 60) .. 's' end
+    return math.floor(m / 60) .. 'h ' .. (m % 60) .. 'm'
+end
+
+local function formatIdentifiers(identifiers)
+    if type(identifiers) ~= 'table' then return nil end
+    local order = { 'license', 'discord', 'steam', 'fivem', 'xbl', 'live' }
+    local lines, seen = {}, {}
+    local function line(kind)
+        local v = identifiers[kind]
+        if v then
+            seen[kind] = true
+            lines[#lines + 1] = ('%s: `%s`'):format(kind:sub(1, 1):upper() .. kind:sub(2), cleanText(tostring(v)):gsub('`', "'"))
+        end
+    end
+    for _, kind in ipairs(order) do line(kind) end
+    for kind in pairs(identifiers) do
+        if not seen[kind] then line(kind) end
+    end
+    if #lines == 0 then return nil end
+    return truncate(table.concat(lines, '\n'), 400)
+end
+
+local function addField(fields, name, value, inline)
+    if value and value ~= '' and value ~= '-' then
+        fields[#fields + 1] = { name = name, value = truncate(value, 400), inline = inline or false }
+    end
+end
 
 local function sendWebhook(payload)
     if not Config.WebhookUrl or Config.WebhookUrl == '' then return end
-    local idLines = {}
-    if type(payload.identifiers) == 'table' then
-        for kind, value in pairs(payload.identifiers) do
-            idLines[#idLines + 1] = kind .. ':' .. value
-        end
+    local fields = {}
+    if payload.playerName or payload.source then
+        addField(fields, 'Player', cleanText(payload.playerName or '?') .. '\nID: ' .. tostring(payload.source), true)
     end
-    local fields = {
-        { name = 'Player', value = truncate(tostring(payload.playerName or '?') .. ' (id ' .. tostring(payload.source) .. ')', 200), inline = true },
-        { name = 'Framework', value = truncate(tostring(payload.framework or '-') .. (payload.job and (' / ' .. payload.job) or '') .. (payload.frameworkGroup and (' / ' .. payload.frameworkGroup) or ''), 200), inline = true },
-        { name = 'Invoking resource', value = truncate(payload.invokingResource or payload.resourceName or '-', 200), inline = true },
-        { name = 'Event', value = truncate(payload.event or '-', 200), inline = true },
-        { name = 'Identifiers', value = truncate(#idLines > 0 and table.concat(idLines, '\n') or '-', 400), inline = false },
-    }
-    if payload.argsPreview and payload.argsPreview ~= '' then
-        fields[#fields + 1] = { name = 'Arguments', value = truncate(payload.argsPreview, 400), inline = false }
+    if payload.framework and payload.framework ~= 'standalone' then
+        local fw = payload.framework
+        if payload.job then fw = fw .. ' · job: ' .. cleanText(payload.job) end
+        if payload.frameworkGroup then fw = fw .. ' · group: ' .. cleanText(payload.frameworkGroup) end
+        addField(fields, 'Framework', fw, true)
     end
     if payload.ip and Config.DiscordSendIp then
-        fields[#fields + 1] = { name = 'IP address', value = truncate(payload.ip, 100), inline = true }
+        addField(fields, 'IP address', payload.ip, true)
+    end
+    addField(fields, 'Identifiers', formatIdentifiers(payload.identifiers), false)
+    addField(fields, 'Invoking resource', payload.invokingResource and cleanText(payload.invokingResource) or nil, true)
+    if payload.resourceName and not payload.invokingResource then
+        addField(fields, 'Resource', cleanText(payload.resourceName), true)
+    end
+    addField(fields, 'Event', payload.event and cleanText(payload.event) or nil, true)
+    addField(fields, 'Arguments', payload.argsPreview and cleanText(payload.argsPreview) or nil, false)
+    if payload.durationSeconds then
+        addField(fields, 'Session duration', formatDuration(payload.durationSeconds), true)
+    end
+    if payload.amount then
+        addField(fields, 'Amount', ('+%s %s'):format(tostring(payload.amount), cleanText(payload.moneyType or '')), true)
+    end
+    if payload.reason then
+        addField(fields, 'Reason', cleanText(payload.reason), true)
+    end
+    if payload.creationsInWindow then
+        addField(fields, 'Vehicles created', tostring(payload.creationsInWindow) .. ' in window', true)
+    end
+    if payload.hitsInWindow then
+        addField(fields, 'Honeypot hits', tostring(payload.hitsInWindow) .. ' in window', true)
+    end
+    if payload.joinsInWindow then
+        addField(fields, 'Joins in window', tostring(payload.joinsInWindow), true)
+    end
+    if payload.otherSource then
+        addField(fields, 'Also connected as', 'ID ' .. tostring(payload.otherSource), true)
+    end
+    if payload.previousName then
+        addField(fields, 'Previous name', cleanText(payload.previousName), true)
+    end
+    if payload.uptimeSeconds then
+        addField(fields, 'Resource uptime', formatDuration(payload.uptimeSeconds), true)
+    end
+    if payload.stopsInWindow then
+        addField(fields, 'Stops in window', tostring(payload.stopsInWindow), true)
+    end
+    if payload.gapSeconds then
+        addField(fields, 'Gap since last run', formatDuration(payload.gapSeconds), true)
+    end
+    if type(payload.otherNames) == 'table' and #payload.otherNames > 0 then
+        local names = {}
+        for _, n in ipairs(payload.otherNames) do names[#names + 1] = cleanText(n) end
+        addField(fields, 'Linked player names', table.concat(names, ', '), false)
     end
     if type(payload.otherLicenses) == 'table' and #payload.otherLicenses > 0 then
-        fields[#fields + 1] = { name = 'Linked licenses (alts)', value = truncate(table.concat(payload.otherLicenses, ', '), 400), inline = false }
+        local lics = {}
+        for _, l in ipairs(payload.otherLicenses) do lics[#lics + 1] = ('`%s`'):format(cleanText(l):gsub('`', "'")) end
+        addField(fields, 'Linked licenses (alts)', table.concat(lics, ', '), false)
     end
     local content = nil
     if payload.severity == 'critical' and Config.WebhookMentionRoleId and Config.WebhookMentionRoleId ~= '' then
         content = ('<@&%s>'):format(Config.WebhookMentionRoleId)
     end
+    local description = payload.message and cleanText(payload.message) or ''
     local body = {
         username = 'Blink Companion',
         embeds = {
             {
-                title = truncate((payload.type or 'incident') .. ' — ' .. (payload.severity or 'info'), 120),
-                description = truncate(payload.message or '', 900),
+                title = truncate(humanTitle(payload), 120),
+                description = truncate(description, 900),
                 color = WEBHOOK_COLORS[payload.severity] or WEBHOOK_COLORS.info,
                 fields = fields,
-                footer = { text = 'Blink Companion by ox0n (WIP — results not guaranteed) — evidence for staff review, never an auto-ban' },
+                timestamp = payload.tsIso or nil,
+                footer = { text = ('Blink Companion by ox0n · %s · WIP — results not guaranteed'):format(
+                    cleanText(Config.ServerName or 'FiveM server'), payload.tsIso or '') },
             },
         },
     }
