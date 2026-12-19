@@ -123,6 +123,50 @@ Incident types: `honeypot`, `honeypot_burst`, `money_anomaly`,
 `duplicate_session`, `reconnect_loop`, `session_rename`, `session_join`,
 `session_drop`.
 
+## Discord logs (webhook)
+
+Every incident can also post to a Discord channel as an embed
+(severity-coloured: info blue, medium orange, high red, critical dark red;
+critical incidents can @mention a role). Setup takes a minute:
+
+1. In Discord, open the staff-logs channel → **Edit Channel** (gear) →
+   **Integrations** → **Webhooks** → **New Webhook**. Name it e.g.
+   `Blink Companion`, pick the channel, **Copy Webhook URL**.
+   (You need *Manage Webhooks* permission in that channel.)
+2. In the resource's `config.lua`, paste it:
+   ```lua
+   Config.WebhookUrl = 'https://discord.com/api/webhooks/123.../abc...'
+   ```
+3. Optional: role pings on critical incidents — turn on Discord
+   **Developer Mode** (Settings → Advanced), right-click the role →
+   **Copy Role ID**, then set:
+   ```lua
+   Config.WebhookMentionRoleId = '123456789012345678'
+   ```
+4. Restart the resource (`restart <folder-name>` in the server console).
+   That's it — incidents now mirror to Discord. Console and
+   `incidents-*.jsonl` logging continue regardless.
+
+Notes for staff:
+
+- **Channel flood warning:** with the default `Config.LogSessions = true`,
+  every join/drop also posts (blue embeds). For a detections-only channel,
+  set `Config.LogSessions = false` — honeypots, bursts, money/vehicle
+  anomalies, resource alerts and session anomalies still post.
+- **Test it:** temporarily add any throwaway resource to
+  `Config.WatchedResources` and restart that resource — a
+  `resource_stop` embed should land in Discord within a second. Remove it
+  from the list afterwards (or keep it — harmless).
+- **Treat the webhook URL like a password.** Anyone holding it can post
+  into the channel. Never commit a real URL to a public repo; keep it in
+  the server's `config.lua` only, and rotate it in Discord if it leaks.
+- **Troubleshooting:** nothing arrives → check the URL for stray
+  whitespace/quotes and restart the resource after editing; incidents
+  still appear in the server console either way, so compare console vs
+  Discord to isolate whether it's the resource or Discord. Discord
+  rate-limits webhooks per channel — on very busy servers consider
+  `Config.LogSessions = false` first.
+
 Staff commands (ACE-restricted, in-game or server console):
 
 - `/sessionstatus` — framework, uptime, incident counts, active sessions
