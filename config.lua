@@ -80,6 +80,15 @@ Config.MaxIncidentFileBytes = 1048576
 -- from multiple servers). Free text.
 Config.ServerName = 'FiveM server'
 
+-- Fallback version if fxmanifest metadata is unavailable. Keep in sync with
+-- fxmanifest.lua (the manifest version is the source of truth when present).
+Config.Version = '1.4.0'
+
+-- Startup update check: on resource start, asks GitHub for the latest
+-- BLINK-Companion release (ETag-cached in state.json) and prints a banner
+-- in the server console if you're behind. One cheap request per restart.
+Config.UpdateCheck = true
+
 -- Log the (truncated) arguments a honeypot was fired with. Menus often pass
 -- the target/amount, which is useful evidence. Keep on; values are capped.
 Config.LogHoneypotArgs = true

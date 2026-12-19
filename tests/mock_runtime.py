@@ -36,8 +36,14 @@ lua.globals().GetPlayerEndpoint = lambda src: _ENDPOINTS.get(src, "203.0.113.7:3
 webhook_bodies = []
 
 
+update_requests = []
+timeouts = []
+
+
 def _capture_webhook(*args):
-    if len(args) > 3:
+    if len(args) > 2 and args[2] == "GET":
+        update_requests.append(args)
+    elif len(args) > 3:
         webhook_bodies.append(args[3])
 lua.globals().GetInvokingResource = lambda: "some-menu-resource"
 lua.globals().GetResourceState = lambda name: "stopped"
@@ -47,6 +53,8 @@ lua.globals().RegisterCommand = lambda name, fn, restricted: commands.update({na
 lua.globals().TriggerClientEvent = lambda *a: None
 lua.globals().PerformHttpRequest = _capture_webhook
 lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
+lua.globals().GetResourceMetadata = lambda res, key: "1.4.0"
+lua.globals().SetTimeout = lambda ms, fn: timeouts.append(fn)
 
 
 def _json_encode(table):
@@ -237,6 +245,35 @@ lua.globals().source = 99
 before = content().count("money_anomaly")
 handlers["QBCore:Server:OnMoneyChange"][0](7, "cash", 999999, "spoofed")
 check(content().count("money_anomaly") == before, "spoofed money target ignored")
+
+# update check: schedule on self-start, then drive fake GitHub responses
+import json as _json2
+
+for _fn in handlers.get("onResourceStart", []):
+    _fn("blink-companion")
+check(len(timeouts) >= 1, "update check scheduled on start")
+timeouts[-1]()  # checkForUpdates -> PerformHttpRequest GET captured
+check(len(update_requests) >= 1 and "BLINK-Companion/releases/latest" in update_requests[-1][0],
+      "update check hits GitHub latest endpoint")
+update_requests[-1][1](403, "", lua.table_from({}))  # rate limited: silent, no banner
+check("UPDATE AVAILABLE" not in lua.globals()._printed_text(), "no banner on HTTP 403")
+
+timeouts[-1]()
+update_requests[-1][1](200, _json2.dumps({"tag_name": "v1.4.0"}), lua.table_from({"ETag": '"e1"'}))
+check("UPDATE AVAILABLE" not in lua.globals()._printed_text(), "no banner when up to date")
+
+timeouts[-1]()
+sent_headers = {str(k): v for k, v in update_requests[-1][4].items()}
+check(sent_headers.get("If-None-Match") == '"e1"', "ETag sent on revalidation")
+update_requests[-1][1](200, _json2.dumps({"tag_name": "v9.9.9"}), lua.table_from({}))
+check("UPDATE AVAILABLE: v9.9.9 (you have v1.4.0)" in lua.globals()._printed_text(), "banner printed for newer release")
+
+timeouts[-1]()
+update_requests[-1][1](200, "not-json{{{", lua.table_from({}))  # malformed body: no error (would raise here)
+check(True, "malformed update response tolerated")
+
+commands["sessionstatus"](0)
+check("update=v9.9.9 AVAILABLE" in lua.globals()._printed_text(), "sessionstatus reports available update")
 
 print("incident lines:", content().count("\n"))
 print("\nRESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILURES: {fails}")

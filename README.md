@@ -131,6 +131,26 @@ Incident types: `honeypot`, `honeypot_burst`, `money_anomaly`,
 `session_drop`, `alt_ip_shared`, `alt_discord_shared`,
 `companion_restart_gap`.
 
+## Updates
+
+On every resource start (5 seconds in), the companion checks GitHub for the
+latest BLINK-Companion release. The request is ETag-cached in `state.json`,
+so restarts cost one cheap conditional request. If a newer version exists,
+a banner prints in the server console (visible in txAdmin):
+
+```
+[blink-companion] ============================================================
+[blink-companion] UPDATE AVAILABLE: v1.5.0 (you have v1.4.0)
+[blink-companion] Download the new zip: https://github.com/account-IlIl/BLINK-Companion/releases
+[blink-companion] ============================================================
+```
+
+`/sessionstatus` also reports the last known update state. Network or
+parse failures are silent (enable `Config.Debug` to see them). Set
+`Config.UpdateCheck = false` on air-gapped servers. Updating is just the
+usual folder swap + restart — your `config.lua` and incident files live
+outside the zip contents you replace, so copy your config over.
+
 ## Discord logs (webhook)
 
 Every incident can also post to a Discord channel as an embed
@@ -198,6 +218,8 @@ Staff commands (ACE-restricted, in-game or server console):
 | `Config.WebhookMentionRoleId` | `''` | Role @mentioned on critical incidents |
 | `Config.MaxIncidentFileBytes` | `1048576` | Stop appending to a day's file past this size |
 | `Config.ServerName` | `'FiveM server'` | Label written into every incident |
+| `Config.UpdateCheck` | `true` | Startup check for a newer release (console banner) |
+| `Config.Version` | `'1.4.0'` | Fallback version if fxmanifest metadata is unavailable |
 | `Config.LogHoneypotArgs` | `true` | Log truncated honeypot arguments |
 | `Config.HoneypotBurstCount` / `WindowSeconds` | `5` / `60` | Burst escalation threshold |
 | `Config.VehicleBurstThreshold` / `WindowSeconds` | `10` / `60` | Player-created vehicle burst |

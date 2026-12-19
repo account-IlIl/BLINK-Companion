@@ -508,6 +508,96 @@ local function writeState(state)
     end)
 end
 
+-- ------------------------------------------------------------ update check
+-- On start (delayed a few seconds so startup logs stay readable) ask GitHub
+-- for the latest BLINK-Companion release. ETag-cached in state.json so
+-- restarts cost one cheap conditional request. A newer release prints a
+-- loud banner in the server console (visible in txAdmin). Fail-soft: any
+-- network/parse problem is silent unless Config.Debug.
+local updateCache = { etag = nil, latest = nil, checkedAt = nil }
+local updateCheckRunning = false
+local updateAnnounced = false
+
+local function currentVersion()
+    local ok, v = pcall(GetResourceMetadata, GetCurrentResourceName(), 'version')
+    if ok and v then return tostring(v) end
+    return Config.Version or '0.0.0'
+end
+
+local function parseVersion(v)
+    local parts = {}
+    for seg in tostring(v or ''):gsub('^v', ''):gmatch('[^%.]+') do
+        parts[#parts + 1] = tonumber(seg) or 0
+    end
+    return parts
+end
+
+local function isNewerVersion(latest, current)
+    local a, b = parseVersion(latest), parseVersion(current)
+    for i = 1, math.max(#a, #b) do
+        local av, bv = a[i] or 0, b[i] or 0
+        if av ~= bv then return av > bv end
+    end
+    return false
+end
+
+local function findHeader(headers, name)
+    if type(headers) ~= 'table' then return nil end
+    local wanted = string.lower(name)
+    for k, v in pairs(headers) do
+        if string.lower(tostring(k)) == wanted then return v end
+    end
+    return nil
+end
+
+local function persistUpdateCache()
+    writeState({
+        startedAt = watchedStartedAt[GetCurrentResourceName()] or RESOURCE_STARTED_AT,
+        cleanShutdown = false,
+        version = '1.4.0',
+        updateEtag = updateCache.etag,
+        updateLatest = updateCache.latest,
+        updateCheckedAt = updateCache.checkedAt,
+    })
+end
+
+local function checkForUpdates()
+    if updateCheckRunning then return end
+    updateCheckRunning = true
+    local headers = {
+        ['User-Agent'] = 'BlinkCompanion/' .. currentVersion(),
+        ['Accept'] = 'application/vnd.github+json',
+    }
+    if updateCache.etag then headers['If-None-Match'] = updateCache.etag end
+    local okCall = pcall(function()
+        PerformHttpRequest('https://api.github.com/repos/account-IlIl/BLINK-Companion/releases/latest',
+            function(status, body, respHeaders)
+                updateCheckRunning = false
+                local latest = updateCache.latest
+                if status == 200 and body then
+                    local okDec, data = pcall(json.decode, body)
+                    if okDec and type(data) == 'table' and data.tag_name then
+                        latest = tostring(data.tag_name):gsub('^v', '')
+                        updateCache.etag = findHeader(respHeaders, 'etag') or updateCache.etag
+                    end
+                elseif status ~= 304 and Config.Debug then
+                    print(('[blink-companion] update check failed (HTTP %s)'):format(tostring(status)))
+                end
+                if latest then updateCache.latest = latest end
+                updateCache.checkedAt = os.time()
+                persistUpdateCache()
+                if latest and isNewerVersion(latest, currentVersion()) and not updateAnnounced then
+                    updateAnnounced = true
+                    print('[blink-companion] ============================================================')
+                    print(('[blink-companion] UPDATE AVAILABLE: v%s (you have v%s)'):format(latest, currentVersion()))
+                    print('[blink-companion] Download the new zip: https://github.com/account-IlIl/BLINK-Companion/releases')
+                    print('[blink-companion] ============================================================')
+                end
+            end, 'GET', '', headers)
+    end)
+    if not okCall then updateCheckRunning = false end
+end
+
 AddEventHandler('onResourceStop', function(resourceName)
     local now = os.time()
     if resourceName == GetCurrentResourceName() then
@@ -516,7 +606,10 @@ AddEventHandler('onResourceStop', function(resourceName)
             startedAt = prev and prev.startedAt or now,
             stoppedAt = now,
             cleanShutdown = true,
-            version = '1.3.0',
+            version = '1.4.0',
+            updateEtag = updateCache.etag,
+            updateLatest = updateCache.latest,
+            updateCheckedAt = updateCache.checkedAt,
         })
         return
     end
@@ -558,14 +651,24 @@ AddEventHandler('onResourceStart', function(resourceName)
     if resourceName == GetCurrentResourceName() then
         watchedStartedAt[resourceName] = now
         local prevState = readState()
-        writeState({ startedAt = now, cleanShutdown = false, version = '1.2.0' })
-        print(('[blink-companion] started v1.3.0 (framework=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
+        if prevState then
+            updateCache.etag = prevState.updateEtag
+            updateCache.latest = prevState.updateLatest
+            updateCache.checkedAt = tonumber(prevState.updateCheckedAt) or nil
+        end
+        writeState({ startedAt = now, cleanShutdown = false, version = '1.4.0',
+                     updateEtag = updateCache.etag, updateLatest = updateCache.latest,
+                     updateCheckedAt = updateCache.checkedAt })
+        print(('[blink-companion] started v1.4.0 (framework=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
             BlinkFramework and BlinkFramework.name or 'standalone',
             Config.HoneypotAction or 'log', #(Config.WatchedResources or {}), incidentFileName()))
         if suffixAutoRandomized then
             print('[blink-companion] EventSuffix left at default: auto-randomized for this run. Set Config.EventSuffix to pin stable names.')
         end
         local prevStartedAt = prevState and tonumber(prevState.startedAt) or nil
+        if Config.UpdateCheck then
+            SetTimeout(5000, checkForUpdates)
+        end
         if prevState and not prevState.cleanShutdown and prevStartedAt and (now - prevStartedAt) > 120 then
             appendIncident({
                 type = 'companion_restart_gap',
@@ -811,9 +914,19 @@ end
 RegisterCommand('sessionstatus', function(src)
     local active = 0
     for _ in pairs(sessions) do active = active + 1 end
-    chatOrPrint(src, ('[blink-companion] framework=%s uptime=%ds incidents=%d (honeypots=%d) activeSessions=%d watched=%d file=%s'):format(
+    local updateText = ''
+    if Config.UpdateCheck then
+        if updateCache.latest and isNewerVersion(updateCache.latest, currentVersion()) then
+            updateText = (' update=v%s AVAILABLE'):format(updateCache.latest)
+        elseif updateCache.latest then
+            updateText = (' update=up-to-date (v%s)'):format(updateCache.latest)
+        else
+            updateText = ' update=not-checked-yet'
+        end
+    end
+    chatOrPrint(src, ('[blink-companion] framework=%s uptime=%ds incidents=%d (honeypots=%d) activeSessions=%d watched=%d file=%s%s'):format(
         BlinkFramework and BlinkFramework.name or 'standalone', os.time() - RESOURCE_STARTED_AT,
-        counts.total, counts.honeypots or 0, active, #(Config.WatchedResources or {}), incidentFileName()))
+        counts.total, counts.honeypots or 0, active, #(Config.WatchedResources or {}), incidentFileName(), updateText))
 end, true)
 
 RegisterCommand('sessionrecent', function(src, args)
