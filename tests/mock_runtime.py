@@ -22,7 +22,8 @@ lua.globals().AddEventHandler = add_handler
 lua.globals().SaveResourceFile = lambda res, fname, content: files.update({fname: content}) or True
 lua.globals().LoadResourceFile = lambda res, fname: files.get(fname)
 lua.globals().GetCurrentResourceName = lambda: "blink-companion"
-lua.globals().GetPlayerName = lambda src: "TestPlayer" if src else None
+NAMES = {21: "Alice", 22: "Alice", 41: "AliceA", 42: "BobB", 43: "AliceA", 51: "Rich"}
+lua.globals().GetPlayerName = lambda src: NAMES.get(src, "TestPlayer") if src else None
 _IDS = {
     41: ["license:licA", "discord:111"],
     42: ["license:licB", "discord:222"],
@@ -159,11 +160,12 @@ check('"type": "vehicle_burst"' in content(), "vehicle burst logged at threshold
 
 # sessions: join, duplicate license, rename, drop
 lua.globals().source = 21
-handlers["playerConnecting"][0]("Alice")
+handlers["playerJoining"][0]()
 lua.globals().source = 22
-handlers["playerConnecting"][0]("Alice")
+handlers["playerJoining"][0]()
 check('"type": "duplicate_session"' in content(), "duplicate license session flagged")
-handlers["playerConnecting"][0]("Alice2")
+NAMES[22] = "Alice2"
+handlers["playerJoining"][0]()
 check('"type": "session_rename"' in content(), "rename flagged")
 lua.globals().source = 22
 handlers["playerDropped"][0]("left")
@@ -190,21 +192,21 @@ check("#" in lua.globals()._printed_text(), "blinkrecent prints incidents")
 # alt linkage: licB on licA's IP flags; licA on a fresh IP does not
 C.WebhookUrl = "https://discord.test/hook"
 lua.globals().source = 41
-handlers["playerConnecting"][0]("AliceA")
+handlers["playerJoining"][0]()
 check(content().count("alt_ip_shared") == 0, "first license on IP does not flag alt")
 _join_body = webhook_bodies[-1] if webhook_bodies else ""
 check("Player joined" in _join_body, "discord title humanized (Player joined)")
 check("License: `licA`" in _join_body, "identifiers formatted with labels/code ticks")
 check('"name": "Event"' not in _join_body, "no placeholder Event field on session embed")
 lua.globals().source = 42
-handlers["playerConnecting"][0]("BobB")
+handlers["playerJoining"][0]()
 check(content().count("alt_ip_shared") == 1, "different license on same IP flags alt")
 check("licA" in content(), "alt incident names linked license")
 check('"ip": "203.0.113.7"' in content(), "incident ip recorded without port")
 check(any("203.0.113.7" in (b or "") for b in webhook_bodies), "discord embed includes IP")
 check(any("licA" in (b or "") for b in webhook_bodies), "discord embed lists linked license")
 lua.globals().source = 43
-handlers["playerConnecting"][0]("AliceA")
+handlers["playerJoining"][0]()
 check(content().count("alt_ip_shared") == 1, "known license on new IP does not flag alt")
 handlers["playerDropped"][0]("left")
 _drop_body = webhook_bodies[-1] if webhook_bodies else ""
@@ -232,7 +234,10 @@ end } }
 """)
 lua.globals().BlinkFramework.name = "qbcore"
 lua.globals().source = 51
-handlers["playerConnecting"][0]("Rich")
+handlers["playerJoining"][0]()
+check('"Rich"' not in content(), "join incidents queued until player fully loaded")
+handlers["QBCore:Server:OnPlayerLoaded"][0](51)
+check('"Rich"' in content() and '"vehiclesOwned": 4' in content(), "loaded flush emits queued join with economy snapshot")
 handlers[ev("medical:treatPlayer")][0]()
 c = content()
 check('"cash": 1250' in c and '"bank": 50000' in c, "economy cash/bank in incident")

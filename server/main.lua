@@ -876,16 +876,53 @@ AddEventHandler('onResourceStart', function(resourceName)
 end)
 
 -- ------------------------------------------------------------------- sessions
-AddEventHandler('playerConnecting', function(playerName)
+-- Tracking starts at playerJoining (real player id). playerConnecting only
+-- has a temporary id and no framework player object yet, which used to make
+-- join embeds carry a bogus id and no economy data. Join-related incidents
+-- are QUEUED and flushed once the framework reports the player fully loaded
+-- (QB/Qbox OnPlayerLoaded, ESX playerLoaded) so embeds include the economy
+-- snapshot; standalone flushes immediately, others fall back after 15s.
+local pendingJoins = {}
+local joinQueue = nil
+
+local function queueJoinIncident(payload, opts)
+    if joinQueue then
+        joinQueue[#joinQueue + 1] = { payload = payload, opts = opts }
+    else
+        appendIncident(payload, opts)
+    end
+end
+
+local function flushPendingJoin(srcKey)
+    local pending = pendingJoins[srcKey]
+    if not pending then return end
+    pendingJoins[srcKey] = nil
+    local srcNum = tonumber(srcKey)
+    if Config.EconomyInLogs and srcNum then pcall(refreshEconomySnapshot, srcNum) end
+    for _, item in ipairs(pending) do
+        appendIncident(item.payload, item.opts)
+    end
+end
+
+local function onPlayerFullyLoaded(srcArg)
+    local src = tonumber(srcArg) or tonumber(source)
+    if not src then return end
+    if Config.EconomyInLogs then pcall(refreshEconomySnapshot, src) end
+    flushPendingJoin(tostring(src))
+end
+
+AddEventHandler('QBCore:Server:OnPlayerLoaded', function(srcArg) onPlayerFullyLoaded(srcArg) end)
+AddEventHandler('qbx_core:server:onPlayerLoaded', function(srcArg) onPlayerFullyLoaded(srcArg) end)
+AddEventHandler('esx:playerLoaded', function(playerId) onPlayerFullyLoaded(playerId) end)
+
+local function handlePlayerJoining(playerName)
     local src = source
     local srcKey = tostring(src)
     local now = os.time()
     local identifiers = collectIdentifiers(src)
     local license = collectIdentifiers(src, { 'license' }).license
     sessions[srcKey] = { joinedAt = now, name = playerName, license = license }
-    if Config.EconomyInLogs then
-        pcall(refreshEconomySnapshot, src)
-    end
+    joinQueue = {}
 
     if license then
         -- Bound the forever-growing per-license history maps: on a public
@@ -934,7 +971,7 @@ AddEventHandler('playerConnecting', function(playerName)
             if ip then
                 local others, names = otherLicenses(ipLicenses, ip)
                 if #others > 0 then
-                    appendIncident({
+                    queueJoinIncident({
                         type = 'alt_ip_shared',
                         severity = 'medium',
                         source = src,
@@ -950,7 +987,7 @@ AddEventHandler('playerConnecting', function(playerName)
             if discordVal then
                 local others, names = otherLicenses(discordLicenses, discordVal)
                 if #others > 0 then
-                    appendIncident({
+                    queueJoinIncident({
                         type = 'alt_discord_shared',
                         severity = 'medium',
                         source = src,
@@ -974,7 +1011,7 @@ AddEventHandler('playerConnecting', function(playerName)
 
         -- Duplicate live session on the same primary identifier.
         if Config.DuplicateSessionCheck and licenseToSource[license] and licenseToSource[license] ~= srcKey then
-            appendIncident({
+            queueJoinIncident({
                 type = 'duplicate_session',
                 severity = 'medium',
                 source = src,
@@ -989,7 +1026,7 @@ AddEventHandler('playerConnecting', function(playerName)
         -- Rename tracking (same license, new name).
         local prevName = lastNameByLicense[license]
         if prevName and prevName ~= playerName then
-            appendIncident({
+            queueJoinIncident({
                 type = 'session_rename',
                 severity = 'info',
                 source = src,
@@ -1006,7 +1043,7 @@ AddEventHandler('playerConnecting', function(playerName)
         if #joins >= (Config.ReconnectLoopCount or 5)
             and not (reconnectLoggedAt[license] and (now - reconnectLoggedAt[license]) < 300) then
             reconnectLoggedAt[license] = now
-            appendIncident({
+            queueJoinIncident({
                 type = 'reconnect_loop',
                 severity = 'medium',
                 source = src,
@@ -1020,7 +1057,7 @@ AddEventHandler('playerConnecting', function(playerName)
     end
 
     if Config.LogSessions then
-        appendIncident({
+        queueJoinIncident({
             type = 'session_join',
             severity = 'info',
             source = src,
@@ -1029,6 +1066,21 @@ AddEventHandler('playerConnecting', function(playerName)
             message = 'Player connecting.',
         }, { downgradeIfTrusted = false })
     end
+
+    local queued = joinQueue
+    joinQueue = nil
+    local fwName = BlinkFramework and BlinkFramework.name or 'standalone'
+    if fwName == 'standalone' then
+        for _, item in ipairs(queued) do appendIncident(item.payload, item.opts) end
+    elseif #queued > 0 then
+        pendingJoins[srcKey] = queued
+        local key = srcKey
+        SetTimeout(15000, function() flushPendingJoin(key) end)
+    end
+end
+
+AddEventHandler('playerJoining', function()
+    handlePlayerJoining(playerNameOf(source))
 end)
 
 -- Per-source state cleanup so long-running servers don't accumulate stale
@@ -1051,6 +1103,7 @@ AddEventHandler('playerDropped', function(reason)
     local src = source
     local srcKey = tostring(src)
     local session = sessions[srcKey]
+    if pendingJoins[srcKey] then flushPendingJoin(srcKey) end
     sessions[srcKey] = nil
     cleanupSourceState(srcKey)
     if session and session.license and licenseToSource[session.license] == srcKey then

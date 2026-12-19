@@ -42,7 +42,13 @@ kicks or bans anybody unless you explicitly turn it on in the config.
   patterns (`anticheat`, …) also log at info so you catch ones you forgot
   to list. Note: a resource cannot reliably report its *own* stop, and
   planned restarts look the same as malicious ones — check context.
-- **Session intelligence** — join/drop with duration, **duplicate-license
+- **Session intelligence** — tracking starts at `playerJoining` (real
+  player id); join-related incidents are queued and flushed once the
+  framework reports the player fully loaded (`QBCore:Server:OnPlayerLoaded`,
+  `qbx_core:server:onPlayerLoaded`, `esx:playerLoaded` — 15s fallback), so
+  join embeds carry the real id and economy snapshot instead of the
+  temporary connecting id with an empty player object. Join/drop with
+  duration, **duplicate-license
   sessions** (same license on two player ids at once), **reconnect loops**,
   and license renames — with the identifiers you configure (default:
   `license` + `discord`). Timestamps line up with Blink's client-side
