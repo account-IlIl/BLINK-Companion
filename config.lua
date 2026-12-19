@@ -49,6 +49,15 @@ Config.LogIdentifierTypes = { 'license', 'discord' }
 -- already sees these via txAdmin; this just records them alongside).
 Config.LogIpAddresses = true
 
+-- Economy snapshot in incidents/Discord embeds: cash, bank and playtime
+-- from the live framework player object, plus owned vehicles/properties
+-- counts fetched once per session via oxmysql when available (tables:
+-- player_vehicles/properties for QB/Qbox, owned_vehicles for ESX). All of
+-- it fails soft to "unknown" without the framework/DB. Money figures in
+-- Discord embeds are staff-visible data — keep the channel private.
+Config.EconomyInLogs = true
+Config.EconomyDbLookup = true
+
 -- Also include the IP in Discord webhook embeds. IPs are personal data —
 -- only enable this with a private, staff-only logs channel.
 Config.DiscordSendIp = true
@@ -82,7 +91,7 @@ Config.ServerName = 'FiveM server'
 
 -- Fallback version if fxmanifest metadata is unavailable. Keep in sync with
 -- fxmanifest.lua (the manifest version is the source of truth when present).
-Config.Version = '1.4.2'
+Config.Version = '1.5.0'
 
 -- Startup update check: on resource start, asks GitHub for the latest
 -- BLINK-Companion release (ETag-cached in state.json) and prints a banner

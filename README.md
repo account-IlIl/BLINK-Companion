@@ -47,6 +47,14 @@ kicks or bans anybody unless you explicitly turn it on in the config.
   and license renames — with the identifiers you configure (default:
   `license` + `discord`). Timestamps line up with Blink's client-side
   timeline (Prefetch/BAM/crash-dump times) when staff rebuild an incident.
+- **Economy snapshot** — incidents (and Discord embeds) carry the player's
+  cash, bank, and playtime from the live framework player object, plus
+  **vehicles owned** and **properties owned** counts fetched once per
+  session via oxmysql (`player_vehicles`/`properties` on QB/Qbox,
+  `owned_vehicles` on ESX). Everything fails soft to "unknown" without
+  the framework/DB (`Config.EconomyInLogs`, `Config.EconomyDbLookup`).
+  Money figures landing in Discord are staff-visible data — private
+  channel only.
 - **IP + alt-account linkage** — incidents record the player's IP
   (port stripped), and a connecting license that shares an IP — or a
   Discord id — with a *different* license logs an `alt_ip_shared` /
@@ -213,6 +221,8 @@ Staff commands (ACE-restricted, in-game or server console):
 | `Config.LogIpAddresses` | `true` | Record player IP (port stripped) in local incidents |
 | `Config.DiscordSendIp` | `true` | Include IP in Discord embeds — staff-private channel only |
 | `Config.AltDetection` | `true` | Shared-IP / shared-Discord alt-account linkage incidents |
+| `Config.EconomyInLogs` | `true` | Cash/bank/playtime (+ DB counts) in incidents and embeds |
+| `Config.EconomyDbLookup` | `true` | Vehicles/properties counts via oxmysql (cached per session) |
 | `Config.LogSessions` | `true` | Join/drop session records |
 | `Config.WebhookUrl` | `''` | Discord webhook, empty = off |
 | `Config.WebhookMentionRoleId` | `''` | Role @mentioned on critical incidents |

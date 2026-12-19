@@ -53,7 +53,7 @@ lua.globals().RegisterCommand = lambda name, fn, restricted: commands.update({na
 lua.globals().TriggerClientEvent = lambda *a: None
 lua.globals().PerformHttpRequest = _capture_webhook
 lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
-lua.globals().GetResourceMetadata = lambda res, key: "1.4.2"
+lua.globals().GetResourceMetadata = lambda res, key: "1.5.0"
 lua.globals().SetTimeout = lambda ms, fn: timeouts.append(fn)
 
 
@@ -210,6 +210,37 @@ handlers["playerDropped"][0]("left")
 _drop_body = webhook_bodies[-1] if webhook_bodies else ""
 check("Player left" in _drop_body and "Session duration" in _drop_body, "drop embed shows human title + duration")
 
+# economy snapshot: QB-shaped framework stub + oxmysql stub counts
+lua.execute("""
+exports = setmetatable({}, { __index = function(_, _)
+  return setmetatable({}, { __index = function(_, _)
+    return function(_self, _a)
+      return { Functions = {
+        GetPlayer = function(src) return { PlayerData = {
+          money = { cash = 1250, bank = 50000 }, citizenid = 'CIT1',
+          job = { name = 'mechanic' }, metadata = { playtime = 190 } } } end,
+        HasPermission = function(src, perm) return false end,
+      } }
+    end
+  end })
+end })
+MySQL = { query = { await = function(sql, p)
+  if sql:find('player_vehicles') then return { { c = 4 } } end
+  if sql:find('properties') then return { { c = 2 } } end
+  return {}
+end } }
+""")
+lua.globals().BlinkFramework.name = "qbcore"
+lua.globals().source = 51
+handlers["playerConnecting"][0]("Rich")
+handlers[ev("medical:treatPlayer")][0]()
+c = content()
+check('"cash": 1250' in c and '"bank": 50000' in c, "economy cash/bank in incident")
+check('"playtimeMinutes": 190' in c, "playtime minutes in incident")
+check('"vehiclesOwned": 4' in c and '"propertiesOwned": 2' in c, "DB vehicle/property counts in incident")
+check(any("$1,250" in (b or "") and "$50,000" in (b or "") for b in webhook_bodies), "discord embed formats money")
+check(any("3h 10m" in (b or "") for b in webhook_bodies), "discord embed humanizes playtime")
+
 # DiscordSendIp=false: local incidents keep ip, webhook bodies do not
 C.DiscordSendIp = False
 webhook_bodies.clear()
@@ -273,8 +304,8 @@ timeouts[-1]()
 sent_headers = {str(k): v for k, v in update_requests[-1][4].items()}
 check(sent_headers.get("If-None-Match") == '"e1"', "ETag sent on revalidation")
 update_requests[-1][1](200, _json2.dumps({"tag_name": "v9.9.9"}), lua.table_from({}))
-check("UPDATE AVAILABLE: v9.9.9 (you have v1.4.2)" in lua.globals()._printed_text(), "banner printed for newer release")
-check("started v1.4.2" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
+check("UPDATE AVAILABLE: v9.9.9 (you have v1.5.0)" in lua.globals()._printed_text(), "banner printed for newer release")
+check("started v1.5.0" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
 
 timeouts[-1]()
 update_requests[-1][1](200, "not-json{{{", lua.table_from({}))  # malformed body: no error (would raise here)

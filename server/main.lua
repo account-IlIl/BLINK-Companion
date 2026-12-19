@@ -207,6 +207,17 @@ local function humanTitle(payload)
     return (SEVERITY_EMOJI[payload.severity] or '🔵') .. ' ' .. title
 end
 
+local function formatMoney(n)
+    local v = math.floor(tonumber(n) or 0)
+    local s = tostring(math.abs(v))
+    local out = ''
+    while #s > 3 do
+        out = ',' .. s:sub(-3) .. out
+        s = s:sub(1, -4)
+    end
+    return (v < 0 and '-$' or '$') .. s .. out
+end
+
 local function formatDuration(sec)
     sec = math.floor(tonumber(sec) or 0)
     if sec < 60 then return sec .. 's' end
@@ -255,6 +266,11 @@ local function sendWebhook(payload)
     if payload.ip and Config.DiscordSendIp then
         addField(fields, 'IP address', payload.ip, true)
     end
+    if payload.cash ~= nil then addField(fields, 'Cash', formatMoney(payload.cash), true) end
+    if payload.bank ~= nil then addField(fields, 'Bank', formatMoney(payload.bank), true) end
+    if payload.playtimeMinutes ~= nil then addField(fields, 'Playtime', formatDuration(payload.playtimeMinutes * 60), true) end
+    if payload.vehiclesOwned ~= nil then addField(fields, 'Vehicles owned', tostring(payload.vehiclesOwned), true) end
+    if payload.propertiesOwned ~= nil then addField(fields, 'Properties owned', tostring(payload.propertiesOwned), true) end
     addField(fields, 'Identifiers', formatIdentifiers(payload.identifiers), false)
     addField(fields, 'Invoking resource', payload.invokingResource and cleanText(payload.invokingResource) or nil, true)
     if payload.resourceName and not payload.invokingResource then
@@ -333,6 +349,37 @@ local function sendWebhook(payload)
     end)
 end
 
+-- ------------------------------------------------------- economy snapshot
+local function fetchDbCount(sql, param)
+    if not Config.EconomyDbLookup then return nil end
+    if not MySQL or not MySQL.query then return nil end
+    local ok, res = pcall(function() return MySQL.query.await(sql, { param }) end)
+    if not ok or type(res) ~= 'table' or #res == 0 then return nil end
+    return tonumber(res[1].c)
+end
+
+local function refreshEconomySnapshot(src)
+    local session = sessions[tostring(src)]
+    if not session then return end
+    local econ = nil
+    if BlinkFramework and BlinkFramework.getEconomy then
+        local ok, result = pcall(BlinkFramework.getEconomy, src)
+        if ok then econ = result end
+    end
+    session.economy = econ
+    if econ and econ.citizenid then
+        if econ.framework == 'esx' then
+            econ.vehiclesOwned = fetchDbCount(
+                'SELECT COUNT(*) AS c FROM owned_vehicles WHERE owner = ?', econ.citizenid)
+        else
+            econ.vehiclesOwned = fetchDbCount(
+                'SELECT COUNT(*) AS c FROM player_vehicles WHERE citizenid = ?', econ.citizenid)
+            econ.propertiesOwned = fetchDbCount(
+                'SELECT COUNT(*) AS c FROM properties WHERE owner = ?', econ.citizenid)
+        end
+    end
+end
+
 local function appendIncident(payload, opts)
     opts = opts or {}
     seq = seq + 1
@@ -352,6 +399,26 @@ local function appendIncident(payload, opts)
 
     if payload.source ~= nil and Config.LogIpAddresses and not payload.ip then
         payload.ip = getPlayerIp(payload.source)
+    end
+
+    if payload.source ~= nil and Config.EconomyInLogs then
+        local session = sessions[tostring(payload.source)]
+        local live = nil
+        if BlinkFramework and BlinkFramework.getEconomy then
+            local okLive, result = pcall(BlinkFramework.getEconomy, payload.source)
+            if okLive then live = result end
+        end
+        local snap = session and session.economy or nil
+        local econ = live or snap
+        if econ then
+            payload.cash = econ.cash
+            payload.bank = econ.bank
+            payload.playtimeMinutes = econ.playtimeMinutes
+        end
+        if snap then
+            payload.vehiclesOwned = snap.vehiclesOwned
+            payload.propertiesOwned = snap.propertiesOwned
+        end
     end
 
     if opts.downgradeIfTrusted ~= false and isTrusted(payload) and DOWNGRADE[payload.severity] then
@@ -816,6 +883,9 @@ AddEventHandler('playerConnecting', function(playerName)
     local identifiers = collectIdentifiers(src)
     local license = collectIdentifiers(src, { 'license' }).license
     sessions[srcKey] = { joinedAt = now, name = playerName, license = license }
+    if Config.EconomyInLogs then
+        pcall(refreshEconomySnapshot, src)
+    end
 
     if license then
         -- Bound the forever-growing per-license history maps: on a public

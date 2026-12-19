@@ -99,6 +99,58 @@ function F.detect()
     return F.name
 end
 
+-- Economy snapshot from the live framework player object (in-memory only,
+-- no DB): cash/bank/playtime/citizenid where the core exposes them.
+function F.getEconomy(src)
+    local econ = { framework = F.name }
+    local ok = pcall(function()
+        if F.name == 'qbcore' then
+            local qb = coreObj or safeCall(function() return exports['qb-core']:GetCoreObject() end)
+            if qb then coreObj = qb end
+            local player = qb and qb.Functions and safeCall(qb.Functions.GetPlayer, src)
+            local data = player and player.PlayerData
+            if type(data) == 'table' then
+                if type(data.money) == 'table' then
+                    econ.cash = tonumber(data.money.cash)
+                    econ.bank = tonumber(data.money.bank)
+                end
+                econ.citizenid = data.citizenid
+                if type(data.metadata) == 'table' then
+                    econ.playtimeMinutes = tonumber(data.metadata.playtime)
+                end
+            end
+        elseif F.name == 'qbox' then
+            local player = safeCall(function() return exports.qbx_core:GetPlayer(src) end)
+            local data = player and player.PlayerData
+            if type(data) == 'table' then
+                if type(data.money) == 'table' then
+                    econ.cash = tonumber(data.money.cash)
+                    econ.bank = tonumber(data.money.bank)
+                end
+                econ.citizenid = data.citizenid
+                if type(data.metadata) == 'table' then
+                    econ.playtimeMinutes = tonumber(data.metadata.playtime)
+                end
+            end
+        elseif F.name == 'esx' then
+            local obj = coreObj or safeCall(function() return exports['es_extended']:getSharedObject() end)
+            if obj then coreObj = obj end
+            local xPlayer = obj and safeCall(obj.GetPlayerFromId, src)
+            if xPlayer then
+                econ.citizenid = xPlayer.identifier
+                local bank = safeCall(function() return xPlayer.getAccount('bank') end)
+                local cash = safeCall(function() return xPlayer.getAccount('money') end)
+                if type(bank) == 'table' then econ.bank = tonumber(bank.money) end
+                if type(cash) == 'table' then econ.cash = tonumber(cash.money) end
+                local pt = safeCall(function() return xPlayer.getPlayTime and xPlayer.getPlayTime() end)
+                econ.playtimeMinutes = tonumber(pt) or tonumber(xPlayer.playtime)
+            end
+        end
+    end)
+    if not ok then return { framework = F.name } end
+    return econ
+end
+
 function F.getInfo(src)
     local ok, info = pcall(function()
         if F.name == 'esx' then return esxInfo(src) end
