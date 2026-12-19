@@ -74,6 +74,23 @@ Config.LogSessions = true
 -- incidents are always logged to the server console and incidents.jsonl).
 -- Role to @mention on critical incidents (role id, empty = nobody).
 Config.WebhookMentionRoleId = ''
+
+-- Remote staff commands via a Discord BOT (webhooks cannot receive
+-- commands). Create a bot in the Discord Developer Portal (Application →
+-- Bot → Reset Token), invite it to your server with View Channel + Send
+-- Messages on ONE private staff channel, then set:
+--   Config.DiscordBotToken          = 'MT...' (secret — never commit it)
+--   Config.DiscordCommandChannelId  = '123...' (that channel's id)
+-- Commands are fail-closed: nobody is authorized until you list user ids
+-- here (right-click user in Discord with Developer Mode on → Copy User ID)
+-- and/or role ids (right-click role → Copy Role ID).
+-- Commands: !status !recent [n] [type] !player <id|name> !players !help
+Config.DiscordBotToken = ''
+Config.DiscordCommandChannelId = ''
+Config.DiscordAllowedUserIds = {}
+Config.DiscordAllowedRoleIds = {}
+Config.DiscordCommandPrefix = '!'
+Config.DiscordBotPollSeconds = 10
 Config.WebhookUrl = ''
 
 -- Cap for incidents.jsonl appends: once the file passes this size (bytes),
@@ -91,7 +108,7 @@ Config.ServerName = 'FiveM server'
 
 -- Fallback version if fxmanifest metadata is unavailable. Keep in sync with
 -- fxmanifest.lua (the manifest version is the source of truth when present).
-Config.Version = '1.5.3'
+Config.Version = '1.6.0'
 
 -- Startup update check: on resource start, asks GitHub for the latest
 -- BLINK-Companion release (ETag-cached in state.json) and prints a banner

@@ -211,6 +211,37 @@ Notes for staff:
   rate-limits webhooks per channel — on very busy servers consider
   `Config.LogSessions = false` first.
 
+### Remote commands from Discord (bot)
+
+Webhooks are one-way — they can't receive commands. For staff who aren't
+in-game, the resource also polls **one** Discord channel through a bot
+(REST only, no gateway) and answers prefix commands with embeds:
+
+1. Discord Developer Portal (the `BLINK` app works) → **Bot** →
+   **Reset Token** and copy it. Treat it like a password.
+2. **OAuth2 → URL Generator**: scope `bot`, permissions *View Channel* +
+   *Send Messages* (nothing more). Open the generated URL and invite the
+   bot to your server.
+3. Create a **private staff channel**, note its ID (Developer Mode on →
+   right-click channel → Copy Channel ID), and grant the bot access to
+   just that channel.
+4. In `config.lua`:
+   ```lua
+   Config.DiscordBotToken = 'MT...'          -- from step 1
+   Config.DiscordCommandChannelId = '123...' -- the staff channel
+   Config.DiscordAllowedUserIds = { '456...' } -- your staff user ids (right-click → Copy User ID)
+   -- optional: Config.DiscordAllowedRoleIds = { '789...' }
+   ```
+5. Restart the resource. Commands are **fail-closed**: with empty
+   allowlists nobody can run them. The bot ignores its own messages,
+   polls every `Config.DiscordBotPollSeconds` (min 5s).
+
+Commands (prefix configurable via `Config.DiscordCommandPrefix`):
+`!status`, `!recent [n] [type]`, `!player <id|name>`, `!players`, `!help`.
+`!player` replies include IP only when `Config.DiscordSendIp` is on.
+Use a separate channel for commands vs. log posts if you want them apart
+(the webhook can post to a different channel than the bot watches).
+
 Staff commands (ACE-restricted, in-game or server console):
 
 - `/sessionstatus` — framework, uptime, incident counts, active sessions
@@ -234,6 +265,12 @@ Staff commands (ACE-restricted, in-game or server console):
 | `Config.LogSessions` | `true` | Join/drop session records |
 | `Config.WebhookUrl` | `''` | Discord webhook, empty = off |
 | `Config.WebhookMentionRoleId` | `''` | Role @mentioned on critical incidents |
+| `Config.DiscordBotToken` | `''` | Bot token for remote commands (empty = bot bridge off) |
+| `Config.DiscordCommandChannelId` | `''` | Channel the bot polls for commands |
+| `Config.DiscordAllowedUserIds` | `{}` | User ids authorized to run bot commands |
+| `Config.DiscordAllowedRoleIds` | `{}` | Role ids authorized to run bot commands |
+| `Config.DiscordCommandPrefix` | `'!'` | Command prefix |
+| `Config.DiscordBotPollSeconds` | `10` | Bot poll interval (min 5) |
 | `Config.MaxIncidentFileBytes` | `1048576` | Stop appending to a day's file past this size |
 | `Config.ServerName` | `'FiveM server'` | Label written into every incident |
 | `Config.UpdateCheck` | `true` | Startup check for a newer release (console banner) |

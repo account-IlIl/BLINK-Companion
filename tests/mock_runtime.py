@@ -42,8 +42,17 @@ update_requests = []
 timeouts = []
 
 
+bot_requests = []
+bot_replies = []
+
+
 def _capture_webhook(*args):
-    if len(args) > 2 and args[2] == "GET":
+    url = str(args[0]) if args else ""
+    if len(args) > 2 and args[2] == "GET" and "discord.com" in url:
+        bot_requests.append(args)
+    elif len(args) > 2 and args[2] == "POST" and "discord.com" in url:
+        bot_replies.append(args[3])
+    elif len(args) > 2 and args[2] == "GET":
         update_requests.append(args)
     elif len(args) > 3:
         webhook_bodies.append(args[3])
@@ -55,7 +64,7 @@ lua.globals().RegisterCommand = lambda name, fn, restricted: commands.update({na
 lua.globals().TriggerClientEvent = lambda *a: None
 lua.globals().PerformHttpRequest = _capture_webhook
 lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
-lua.globals().GetResourceMetadata = lambda res, key: "1.5.3"
+lua.globals().GetResourceMetadata = lambda res, key: "1.6.0"
 lua.globals().SetTimeout = lambda ms, fn: timeouts.append(fn)
 lua.globals().ClearTimeout = lambda tid: None
 
@@ -337,8 +346,8 @@ timeouts[-1]()
 sent_headers = {str(k): v for k, v in update_requests[-1][4].items()}
 check(sent_headers.get("If-None-Match") == '"e1"', "ETag sent on revalidation")
 update_requests[-1][1](200, _json2.dumps({"tag_name": "v9.9.9"}), lua.table_from({}))
-check("UPDATE AVAILABLE: v9.9.9 (you have v1.5.3)" in lua.globals()._printed_text(), "banner printed for newer release")
-check("started v1.5.3" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
+check("UPDATE AVAILABLE: v9.9.9 (you have v1.6.0)" in lua.globals()._printed_text(), "banner printed for newer release")
+check("started v1.6.0" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
 
 timeouts[-1]()
 update_requests[-1][1](200, "not-json{{{", lua.table_from({}))  # malformed body: no error (would raise here)
@@ -346,6 +355,43 @@ check(True, "malformed update response tolerated")
 
 commands["sessionstatus"](0)
 check("update=v9.9.9 AVAILABLE" in lua.globals()._printed_text(), "sessionstatus reports available update")
+
+# discord bot bridge: poll -> authorized commands only, chronological, replies
+C.DiscordBotToken = "test-token"
+C.DiscordCommandChannelId = "12345"
+C.DiscordAllowedUserIds = lua.table_from(["42"])
+for _fn in handlers.get("onResourceStart", []):
+    _fn("blink-companion")  # schedules update check + bot poll (8s)
+timeouts[-1]()  # bot poll fires (scheduled after update check)
+check(len(bot_requests) >= 1 and "/channels/12345/messages" in bot_requests[-1][0], "bot polls configured channel")
+_msgs = [
+    {"id": "1002", "content": "!status", "author": {"id": "99", "bot": False}, "member": {"roles": []}},
+    {"id": "1001", "content": "!help", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
+]
+bot_requests[-1][1](200, _json2.dumps(_msgs), lua.table_from({}))
+check(len(bot_replies) == 1 and "commands" in str(bot_replies[-1]).lower(), "only allowlisted user's command answered")
+
+timeouts[-1]()  # next poll preserves cursor
+check("after=1002" in bot_requests[-1][0], "poll cursor advances past newest message")
+bot_requests[-1][1](200, _json2.dumps([
+    {"id": "1003", "content": "!player Rich", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
+]), lua.table_from({}))
+check(any("Rich" in str(b) and "$1,250" in str(b) for b in bot_replies), "!player reply carries economy snapshot")
+
+C.DiscordAllowedUserIds = lua.table_from({})
+_n_replies = len(bot_replies)
+timeouts[-1]()
+bot_requests[-1][1](200, _json2.dumps([
+    {"id": "1004", "content": "!status", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
+]), lua.table_from({}))
+check(len(bot_replies) == _n_replies, "empty allowlist fails closed (nobody authorized)")
+
+C.DiscordAllowedUserIds = lua.table_from(["42"])
+timeouts[-1]()
+bot_requests[-1][1](200, _json2.dumps([
+    {"id": "1005", "content": "!status", "author": {"id": "42", "bot": True}, "member": {"roles": []}},
+]), lua.table_from({}))
+check(len(bot_replies) == _n_replies, "bot's own messages ignored")
 
 print("incident lines:", content().count("\n"))
 print("\nRESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILURES: {fails}")

@@ -779,6 +779,288 @@ local function checkForUpdates()
     if not okCall then updateCheckRunning = false end
 end
 
+-- ------------------------------------------------------- discord bot bridge
+-- Webhooks are one-way (server -> Discord). For staff to RUN commands from
+-- Discord (out of game), the resource polls ONE configured channel via the
+-- Discord REST API with a bot token and executes prefix commands from
+-- allowlisted users/roles only. No gateway/websocket, no client surface.
+local botLastMessageId = nil
+local botPollTimer = nil
+local botPollRunning = false
+
+local function discordBotConfigured()
+    return Config.DiscordBotToken and Config.DiscordBotToken ~= ''
+        and Config.DiscordCommandChannelId and Config.DiscordCommandChannelId ~= ''
+end
+
+local function discordAuthorized(msg)
+    local author = msg and msg.author or nil
+    if not author or author.bot then return false end
+    for _, id in ipairs(Config.DiscordAllowedUserIds or {}) do
+        if tostring(author.id) == tostring(id) then return true end
+    end
+    local roles = msg.member and msg.member.roles or nil
+    if type(roles) == 'table' then
+        for _, r in ipairs(roles) do
+            for _, allowed in ipairs(Config.DiscordAllowedRoleIds or {}) do
+                if tostring(r) == tostring(allowed) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function isNewerMessageId(id, last)
+    if not last then return true end
+    id, last = tostring(id), tostring(last)
+    if #id ~= #last then return #id > #last end
+    return id > last
+end
+
+local function discordReply(embed)
+    local channelId = tostring(Config.DiscordCommandChannelId)
+    pcall(function()
+        PerformHttpRequest('https://discord.com/api/v10/channels/' .. channelId .. '/messages',
+            function() end, 'POST',
+            json.encode({ embeds = { embed } }),
+            {
+                ['Authorization'] = 'Bot ' .. Config.DiscordBotToken,
+                ['Content-Type'] = 'application/json',
+            })
+    end)
+end
+
+local function botFooter(payloadType)
+    return ('Blink Companion by ox0n · %s · %s'):format(
+        cleanText(Config.ServerName or 'FiveM server'), os.date('!%Y-%m-%dT%H:%M:%SZ'))
+end
+
+local function botStatusEmbed()
+    local active = 0
+    for _ in pairs(sessions) do active = active + 1 end
+    local fields = {}
+    addField(fields, 'Framework', BlinkFramework and BlinkFramework.name or 'standalone', true)
+    addField(fields, 'Uptime', formatDuration(os.time() - RESOURCE_STARTED_AT), true)
+    addField(fields, 'Incidents', tostring(counts.total) .. ' (honeypots: ' .. tostring(counts.honeypots or 0) .. ')', true)
+    addField(fields, 'Active sessions', tostring(active), true)
+    addField(fields, 'Watched resources', tostring(#(Config.WatchedResources or {})), true)
+    if Config.UpdateCheck then
+        local upd = 'not checked yet'
+        if updateCache.latest then
+            if isNewerVersion(updateCache.latest, currentVersion()) then
+                upd = ('v%s AVAILABLE'):format(updateCache.latest)
+            else
+                upd = ('up to date (v%s)'):format(updateCache.latest)
+            end
+        end
+        addField(fields, 'Update', upd, true)
+    end
+    return {
+        title = '🛰️ Companion status',
+        color = WEBHOOK_COLORS.info,
+        fields = fields,
+        footer = { text = botFooter('status') },
+        timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+    }
+end
+
+local function botRecentEmbed(args)
+    local n, typeFilter = 5, nil
+    for _, a in ipairs(args) do
+        local num = tonumber(a)
+        if num then n = math.floor(num) elseif not typeFilter then typeFilter = string.lower(a) end
+    end
+    if n < 1 then n = 1 elseif n > 20 then n = 20 end
+    local lines, picked = {}, 0
+    for i = #ring, 1, -1 do
+        local p = ring[i]
+        if not typeFilter or string.lower(p.type or '') == typeFilter then
+            picked = picked + 1
+            lines[#lines + 1] = ('#%d %s **%s** %s (id %s) — %s'):format(
+                p.seq or i, SEVERITY_EMOJI[p.severity] or '', p.type or '?',
+                cleanText(p.playerName or p.resourceName or '?'), tostring(p.source),
+                truncate(cleanText(p.message or ''), 110))
+            if picked >= n then break end
+        end
+    end
+    return {
+        title = '🕘 Recent incidents',
+        description = #lines > 0 and truncate(table.concat(lines, '\n'), 3500) or 'No incidents recorded yet.',
+        color = WEBHOOK_COLORS.info,
+        footer = { text = botFooter('recent') },
+        timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+    }
+end
+
+local function botPlayerEmbed(query)
+    local foundSrc, foundSession = nil, nil
+    local numericId = tonumber(query)
+    for srcKey, sess in pairs(sessions) do
+        local name = sess.name or playerNameOf(tonumber(srcKey))
+        local match = false
+        if numericId then
+            match = tostring(srcKey) == tostring(query)
+        elseif name then
+            match = string.find(string.lower(name), string.lower(query), 1, true) ~= nil
+        end
+        if match then foundSrc, foundSession = tonumber(srcKey), sess break end
+    end
+    if not foundSrc then
+        return {
+            title = '🔍 Player not found',
+            description = ('No connected player matches `%s`. Try `!players` for the current list.'):format(cleanText(query)),
+            color = WEBHOOK_COLORS.medium,
+            footer = { text = botFooter('player') },
+            timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+        }
+    end
+    local identifiers = collectIdentifiers(foundSrc)
+    local econ = nil
+    if BlinkFramework and BlinkFramework.getEconomy then
+        local okE, result = pcall(BlinkFramework.getEconomy, foundSrc)
+        if okE then econ = result end
+    end
+    local snap = foundSession.economy
+    local fwInfo = nil
+    if BlinkFramework and BlinkFramework.getInfo then
+        local okInfo, result = pcall(BlinkFramework.getInfo, foundSrc)
+        if okInfo then fwInfo = result end
+    end
+    local fields = {}
+    addField(fields, 'Player', cleanText(foundSession.name or playerNameOf(foundSrc) or '?') .. '\nID: ' .. tostring(foundSrc), true)
+    local fw = (fwInfo and fwInfo.framework) or (econ and econ.framework) or (BlinkFramework and BlinkFramework.name) or nil
+    if fw and fw ~= 'standalone' then
+        local fwText = fw
+        local job = fwInfo and fwInfo.job or nil
+        if job then fwText = fwText .. ' · job: ' .. cleanText(job) end
+        addField(fields, 'Framework', fwText, true)
+    end
+    if Config.LogIpAddresses and Config.DiscordSendIp then
+        addField(fields, 'IP address', getPlayerIp(foundSrc), true)
+    end
+    addField(fields, 'Session duration', formatDuration(os.time() - foundSession.joinedAt), true)
+    addField(fields, 'Identifiers', formatIdentifiers(identifiers), false)
+    if econ then
+        if econ.cash ~= nil then addField(fields, 'Cash', formatMoney(econ.cash), true) end
+        if econ.bank ~= nil then addField(fields, 'Bank', formatMoney(econ.bank), true) end
+        if econ.playtimeMinutes ~= nil then addField(fields, 'Playtime', formatDuration(econ.playtimeMinutes * 60), true) end
+    end
+    if snap then
+        if snap.vehiclesOwned ~= nil then addField(fields, 'Vehicles owned', tostring(snap.vehiclesOwned), true) end
+        if snap.propertiesOwned ~= nil then addField(fields, 'Properties owned', tostring(snap.propertiesOwned), true) end
+    end
+    return {
+        title = '👤 Player lookup',
+        color = WEBHOOK_COLORS.info,
+        fields = fields,
+        footer = { text = botFooter('player') },
+        timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+    }
+end
+
+local function botPlayersEmbed()
+    local lines = {}
+    for srcKey, sess in pairs(sessions) do
+        local src = tonumber(srcKey)
+        local job = nil
+        if BlinkFramework and BlinkFramework.getInfo then
+            local okE, finfo = pcall(BlinkFramework.getInfo, src)
+            if okE and finfo then job = finfo.job end
+        end
+        lines[#lines + 1] = ('**%s** (id %s)%s · online %s'):format(
+            cleanText(sess.name or (src and playerNameOf(src)) or '?'), srcKey,
+            job and (' · ' .. cleanText(job)) or '', formatDuration(os.time() - sess.joinedAt))
+        if #lines >= 25 then break end
+    end
+    table.sort(lines)
+    return {
+        title = '👥 Players online',
+        description = #lines > 0 and truncate(table.concat(lines, '\n'), 3500) or 'Nobody connected.',
+        color = WEBHOOK_COLORS.info,
+        footer = { text = botFooter('players') },
+        timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+    }
+end
+
+local function botHelpEmbed()
+    return {
+        title = '🤖 Blink Companion commands',
+        description = table.concat({
+            '`!status` — framework, uptime, incident counts, update state',
+            '`!recent [n] [type]` — last incidents (default 5, max 20; optional type filter)',
+            '`!player <id|name>` — connected player detail (economy, identifiers, session time)',
+            '`!players` — who is online right now',
+            '`!help` — this list',
+            '',
+            'Staff-only: commands execute only from allowlisted users/roles in this channel.',
+        }, '\n'),
+        color = WEBHOOK_COLORS.info,
+        footer = { text = botFooter('help') },
+        timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+    }
+end
+
+local function handleBotCommand(content)
+    local prefix = Config.DiscordCommandPrefix or '!'
+    if not content or content:sub(1, #prefix) ~= prefix then return end
+    local tokens = {}
+    for tok in content:sub(#prefix + 1):gmatch('%S+') do tokens[#tokens + 1] = tok end
+    local cmd = string.lower(tokens[1] or '')
+    local args = {}
+    for i = 2, #tokens do args[#args + 1] = tokens[i] end
+    if cmd == 'status' then
+        discordReply(botStatusEmbed())
+    elseif cmd == 'recent' then
+        discordReply(botRecentEmbed(args))
+    elseif cmd == 'player' then
+        if args[1] then discordReply(botPlayerEmbed(table.concat(args, ' '))) end
+    elseif cmd == 'players' then
+        discordReply(botPlayersEmbed())
+    elseif cmd == 'help' then
+        discordReply(botHelpEmbed())
+    end
+end
+
+local pollDiscordCommands
+pollDiscordCommands = function()
+    if botPollRunning then return end
+    if not discordBotConfigured() then return end
+    botPollRunning = true
+    local function scheduleNext()
+        botPollRunning = false
+        local waitSec = math.max(5, tonumber(Config.DiscordBotPollSeconds) or 10)
+        botPollTimer = SetTimeout(waitSec * 1000, pollDiscordCommands)
+    end
+    local path = '/channels/' .. tostring(Config.DiscordCommandChannelId) .. '/messages?limit=20'
+    if botLastMessageId then path = path .. '&after=' .. tostring(botLastMessageId) end
+    local okCall = pcall(function()
+        PerformHttpRequest('https://discord.com/api/v10' .. path,
+            function(status, body)
+                if status == 200 and body then
+                    local okDec, msgs = pcall(json.decode, body)
+                    if okDec and type(msgs) == 'table' then
+                        if #msgs > 0 and msgs[1] and msgs[1].id then
+                            botLastMessageId = msgs[1].id -- newest first
+                        end
+                        for i = #msgs, 1, -1 do
+                            local msg = msgs[i]
+                            if type(msg) == 'table' and discordAuthorized(msg) then
+                                handleBotCommand(msg.content)
+                            end
+                        end
+                    end
+                elseif Config.Debug then
+                    print(('[blink-companion] discord bot poll HTTP %s'):format(tostring(status)))
+                end
+                scheduleNext()
+            end, 'GET', '', {
+                ['Authorization'] = 'Bot ' .. Config.DiscordBotToken,
+                ['User-Agent'] = 'BlinkCompanion/' .. currentVersion(),
+            })
+    end)
+    if not okCall then scheduleNext() end
+end
+
 AddEventHandler('onResourceStop', function(resourceName)
     local now = os.time()
     if resourceName == GetCurrentResourceName() then
@@ -849,6 +1131,9 @@ AddEventHandler('onResourceStart', function(resourceName)
         local prevStartedAt = prevState and tonumber(prevState.startedAt) or nil
         if Config.UpdateCheck then
             SetTimeout(5000, checkForUpdates)
+        end
+        if discordBotConfigured() then
+            botPollTimer = SetTimeout(8000, pollDiscordCommands)
         end
         if prevState and not prevState.cleanShutdown and prevStartedAt and (now - prevStartedAt) > 120 then
             appendIncident({
