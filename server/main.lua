@@ -281,6 +281,9 @@ local function sendWebhook(payload)
     if payload.durationSeconds then
         addField(fields, 'Session duration', formatDuration(payload.durationSeconds), true)
     end
+    if payload.fullyConnectedAfterSeconds ~= nil then
+        addField(fields, 'Time to fully join', formatDuration(payload.fullyConnectedAfterSeconds), true)
+    end
     if payload.amount then
         addField(fields, 'Amount', ('+%s %s'):format(tostring(payload.amount), cleanText(payload.moneyType or '')), true)
     end
@@ -401,6 +404,13 @@ local function appendIncident(payload, opts)
         payload.ip = getPlayerIp(payload.source)
     end
 
+    if payload.type == 'session_join' and payload.source ~= nil then
+        local sess = sessions[tostring(payload.source)]
+        if sess and sess.joinedAt then
+            payload.fullyConnectedAfterSeconds = math.max(0, payload.ts - sess.joinedAt)
+        end
+    end
+
     if payload.source ~= nil and Config.EconomyInLogs then
         local session = sessions[tostring(payload.source)]
         local live = nil
@@ -433,11 +443,11 @@ local function appendIncident(payload, opts)
     if #ring > 100 then table.remove(ring, 1) end
 
     local fwText = payload.framework and (' framework=' .. cleanText(payload.framework) .. (payload.job and ('/' .. cleanText(payload.job)) or '')) or ''
-    print(('[blink-companion][%s] %s%s | player=%s (id %s) ip=%s resource=%s event=%s'):format(
+    print(('[blink-companion][%s] %s%s | player=%s (id %s) ip=%s resource=%s event=%s msg=%s'):format(
         string.upper(payload.severity or 'info'), payload.type, fwText, cleanText(payload.playerName or '?'),
         tostring(payload.source), cleanText(payload.ip or '-'),
         cleanText(payload.invokingResource or payload.resourceName or payload.resource or '-'),
-        cleanText(payload.event or '-')))
+        cleanText(payload.event or '-'), cleanText(truncate(payload.message or '-', 120))))
 
     local okLine, line = pcall(json.encode, payload)
     if not okLine then
@@ -1092,7 +1102,7 @@ local function handlePlayerJoining(playerName)
             source = src,
             playerName = playerName,
             identifiers = identifiers,
-            message = 'Player connecting.',
+            message = 'Player fully connected.',
         }, { downgradeIfTrusted = false })
     end
 
