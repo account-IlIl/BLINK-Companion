@@ -219,7 +219,7 @@ Staff commands (ACE-restricted, in-game or server console):
 | `Config.MaxIncidentFileBytes` | `1048576` | Stop appending to a day's file past this size |
 | `Config.ServerName` | `'FiveM server'` | Label written into every incident |
 | `Config.UpdateCheck` | `true` | Startup check for a newer release (console banner) |
-| `Config.Version` | `'1.4.0'` | Fallback version if fxmanifest metadata is unavailable |
+| `Config.Version` | `'1.4.2'` | Fallback version if fxmanifest metadata is unavailable (fxmanifest is source of truth) |
 | `Config.LogHoneypotArgs` | `true` | Log truncated honeypot arguments |
 | `Config.HoneypotBurstCount` / `WindowSeconds` | `5` / `60` | Burst escalation threshold |
 | `Config.VehicleBurstThreshold` / `WindowSeconds` | `10` / `60` | Player-created vehicle burst |

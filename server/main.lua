@@ -658,7 +658,7 @@ local function persistUpdateCache()
     writeState({
         startedAt = watchedStartedAt[GetCurrentResourceName()] or RESOURCE_STARTED_AT,
         cleanShutdown = false,
-        version = '1.4.0',
+        version = currentVersion(),
         updateEtag = updateCache.etag,
         updateLatest = updateCache.latest,
         updateCheckedAt = updateCache.checkedAt,
@@ -710,7 +710,7 @@ AddEventHandler('onResourceStop', function(resourceName)
             startedAt = prev and prev.startedAt or now,
             stoppedAt = now,
             cleanShutdown = true,
-            version = '1.4.0',
+            version = currentVersion(),
             updateEtag = updateCache.etag,
             updateLatest = updateCache.latest,
             updateCheckedAt = updateCache.checkedAt,
@@ -760,11 +760,11 @@ AddEventHandler('onResourceStart', function(resourceName)
             updateCache.latest = prevState.updateLatest
             updateCache.checkedAt = tonumber(prevState.updateCheckedAt) or nil
         end
-        writeState({ startedAt = now, cleanShutdown = false, version = '1.4.0',
+        writeState({ startedAt = now, cleanShutdown = false, version = currentVersion(),
                      updateEtag = updateCache.etag, updateLatest = updateCache.latest,
                      updateCheckedAt = updateCache.checkedAt })
-        print(('[blink-companion] started v1.4.0 (framework=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
-            BlinkFramework and BlinkFramework.name or 'standalone',
+        print(('[blink-companion] started v%s (framework=%s, action=%s, watched=%d). Incidents -> %s + console.'):format(
+            currentVersion(), BlinkFramework and BlinkFramework.name or 'standalone',
             Config.HoneypotAction or 'log', #(Config.WatchedResources or {}), incidentFileName()))
         if suffixAutoRandomized then
             print('[blink-companion] EventSuffix left at default: auto-randomized for this run. Set Config.EventSuffix to pin stable names.')
@@ -776,10 +776,10 @@ AddEventHandler('onResourceStart', function(resourceName)
         if prevState and not prevState.cleanShutdown and prevStartedAt and (now - prevStartedAt) > 120 then
             appendIncident({
                 type = 'companion_restart_gap',
-                severity = 'medium',
+                severity = 'info',
                 previousStartedAt = prevStartedAt,
                 gapSeconds = now - prevStartedAt,
-                message = 'Companion restarted without a clean-stop record — it may have been stopped externally or the server crashed. Check what changed around that window.',
+                message = 'Previous run left no clean-stop record. An external stop or crash does this — but so do plain server/resource restarts and version updates, so treat as a heads-up, not an alert.',
             }, { downgradeIfTrusted = false })
         end
         return
