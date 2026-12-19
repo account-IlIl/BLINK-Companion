@@ -911,6 +911,35 @@ local function onPlayerFullyLoaded(srcArg)
     flushPendingJoin(tostring(src))
 end
 
+-- Poll-based safety net: if the framework's loaded event never arrives (or
+-- login/character selection takes minutes), queued join incidents flush at
+-- the first poll where the player object actually exists (citizenid/cash
+-- present), and at the latest after 10 minutes. Polls also keep the
+-- vehicles/properties snapshot fresh for later incidents while the
+-- player stays connected.
+local ECONOMY_POLL_OFFSETS = { 15, 30, 60, 120, 300, 600 }
+local scheduleEconomyPoll
+scheduleEconomyPoll = function(srcKey, idx)
+    local session = sessions[srcKey]
+    if not session then return end
+    local offset = ECONOMY_POLL_OFFSETS[idx]
+    if not offset then return end
+    local prev = ECONOMY_POLL_OFFSETS[idx - 1] or 0
+    session.pollTimer = SetTimeout((offset - prev) * 1000, function()
+        local sess = sessions[srcKey]
+        if not sess then return end
+        sess.pollTimer = nil
+        if Config.EconomyInLogs then pcall(refreshEconomySnapshot, tonumber(srcKey)) end
+        local econ = sess.economy
+        local ready = econ and (econ.citizenid ~= nil or econ.cash ~= nil)
+        local isLast = idx >= #ECONOMY_POLL_OFFSETS
+        if pendingJoins[srcKey] and (ready or isLast) then
+            flushPendingJoin(srcKey)
+        end
+        if sessions[srcKey] then scheduleEconomyPoll(srcKey, idx + 1) end
+    end)
+end
+
 AddEventHandler('QBCore:Server:OnPlayerLoaded', function(srcArg) onPlayerFullyLoaded(srcArg) end)
 AddEventHandler('qbx_core:server:onPlayerLoaded', function(srcArg) onPlayerFullyLoaded(srcArg) end)
 AddEventHandler('esx:playerLoaded', function(playerId) onPlayerFullyLoaded(playerId) end)
@@ -1074,8 +1103,7 @@ local function handlePlayerJoining(playerName)
         for _, item in ipairs(queued) do appendIncident(item.payload, item.opts) end
     elseif #queued > 0 then
         pendingJoins[srcKey] = queued
-        local key = srcKey
-        SetTimeout(15000, function() flushPendingJoin(key) end)
+        scheduleEconomyPoll(srcKey, 1)
     end
 end
 
@@ -1085,7 +1113,11 @@ end)
 
 -- Per-source state cleanup so long-running servers don't accumulate stale
 -- entries for every player id that ever connected.
-local function cleanupSourceState(srcKey)
+local function cleanupSourceState(srcKey, session)
+    if session and session.pollTimer then
+        pcall(ClearTimeout, session.pollTimer)
+        session.pollTimer = nil
+    end
     honeypotHits[srcKey] = nil
     burstLoggedAt[srcKey] = nil
     moneyWindows[srcKey] = nil
@@ -1105,7 +1137,7 @@ AddEventHandler('playerDropped', function(reason)
     local session = sessions[srcKey]
     if pendingJoins[srcKey] then flushPendingJoin(srcKey) end
     sessions[srcKey] = nil
-    cleanupSourceState(srcKey)
+    cleanupSourceState(srcKey, session)
     if session and session.license and licenseToSource[session.license] == srcKey then
         licenseToSource[session.license] = nil
     end

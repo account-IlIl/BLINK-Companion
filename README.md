@@ -45,7 +45,9 @@ kicks or bans anybody unless you explicitly turn it on in the config.
 - **Session intelligence** — tracking starts at `playerJoining` (real
   player id); join-related incidents are queued and flushed once the
   framework reports the player fully loaded (`QBCore:Server:OnPlayerLoaded`,
-  `qbx_core:server:onPlayerLoaded`, `esx:playerLoaded` — 15s fallback), so
+  `qbx_core:server:onPlayerLoaded`, `esx:playerLoaded` — plus economy
+  polls at 15s/30s/1m/2m/5m/10m as a safety net when that event is missed
+  or login takes a while), so
   join embeds carry the real id and economy snapshot instead of the
   temporary connecting id with an empty player object. Join/drop with
   duration, **duplicate-license

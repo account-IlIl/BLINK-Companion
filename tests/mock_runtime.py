@@ -22,7 +22,8 @@ lua.globals().AddEventHandler = add_handler
 lua.globals().SaveResourceFile = lambda res, fname, content: files.update({fname: content}) or True
 lua.globals().LoadResourceFile = lambda res, fname: files.get(fname)
 lua.globals().GetCurrentResourceName = lambda: "blink-companion"
-NAMES = {21: "Alice", 22: "Alice", 41: "AliceA", 42: "BobB", 43: "AliceA", 51: "Rich"}
+NAMES = {21: "Alice", 22: "Alice", 41: "AliceA", 42: "BobB", 43: "AliceA", 51: "Rich",
+         52: "LateJoiner", 53: "LateDrop"}
 lua.globals().GetPlayerName = lambda src: NAMES.get(src, "TestPlayer") if src else None
 _IDS = {
     41: ["license:licA", "discord:111"],
@@ -54,8 +55,9 @@ lua.globals().RegisterCommand = lambda name, fn, restricted: commands.update({na
 lua.globals().TriggerClientEvent = lambda *a: None
 lua.globals().PerformHttpRequest = _capture_webhook
 lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
-lua.globals().GetResourceMetadata = lambda res, key: "1.5.0"
+lua.globals().GetResourceMetadata = lambda res, key: "1.5.2"
 lua.globals().SetTimeout = lambda ms, fn: timeouts.append(fn)
+lua.globals().ClearTimeout = lambda tid: None
 
 
 def _json_encode(table):
@@ -218,7 +220,9 @@ exports = setmetatable({}, { __index = function(_, _)
   return setmetatable({}, { __index = function(_, _)
     return function(_self, _a)
       return { Functions = {
-        GetPlayer = function(src) return { PlayerData = {
+        GetPlayer = function(src)
+          if _noCitizen then return { PlayerData = { job = { name = 'mechanic' } } } end
+          return { PlayerData = {
           money = { cash = 1250, bank = 50000 }, citizenid = 'CIT1',
           job = { name = 'mechanic' }, metadata = { playtime = 190 } } } end,
         HasPermission = function(src, perm) return false end,
@@ -245,6 +249,28 @@ check('"playtimeMinutes": 190' in c, "playtime minutes in incident")
 check('"vehiclesOwned": 4' in c and '"propertiesOwned": 2' in c, "DB vehicle/property counts in incident")
 check(any("$1,250" in (b or "") and "$50,000" in (b or "") for b in webhook_bodies), "discord embed formats money")
 check(any("3h 10m" in (b or "") for b in webhook_bodies), "discord embed humanizes playtime")
+
+# poll fallback: loaded event never fires; player object appears late
+lua.globals()._noCitizen = True
+lua.globals().source = 52
+handlers["playerJoining"][0]()
+check('"LateJoiner"' not in content(), "join queued while player object absent")
+timeouts[-1]()  # 15s poll: still no citizenid -> stay queued
+check('"LateJoiner"' not in content(), "early poll does not flush empty snapshot")
+lua.globals()._noCitizen = False
+timeouts[-1]()  # 30s poll: citizenid present -> flush with economy
+check('"LateJoiner"' in content() and '"vehiclesOwned": 4' in content(), "poll flushes join once player object exists")
+
+# final fallback: object never appears -> last (10m) poll flushes anyway
+lua.globals()._noCitizen = True
+lua.globals().source = 53
+handlers["playerJoining"][0]()
+for _ in range(8):
+    if '"LateDrop"' in content():
+        break
+    timeouts[-1]()
+check('"LateDrop"' in content(), "10-minute poll flushes even without player object")
+lua.globals()._noCitizen = False
 
 # DiscordSendIp=false: local incidents keep ip, webhook bodies do not
 C.DiscordSendIp = False
@@ -309,8 +335,8 @@ timeouts[-1]()
 sent_headers = {str(k): v for k, v in update_requests[-1][4].items()}
 check(sent_headers.get("If-None-Match") == '"e1"', "ETag sent on revalidation")
 update_requests[-1][1](200, _json2.dumps({"tag_name": "v9.9.9"}), lua.table_from({}))
-check("UPDATE AVAILABLE: v9.9.9 (you have v1.5.0)" in lua.globals()._printed_text(), "banner printed for newer release")
-check("started v1.5.0" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
+check("UPDATE AVAILABLE: v9.9.9 (you have v1.5.2)" in lua.globals()._printed_text(), "banner printed for newer release")
+check("started v1.5.2" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
 
 timeouts[-1]()
 update_requests[-1][1](200, "not-json{{{", lua.table_from({}))  # malformed body: no error (would raise here)

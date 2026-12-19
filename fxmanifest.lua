@@ -5,7 +5,7 @@ game 'gta5'
 -- nothing here should advertise what this resource does. Branding lives in
 -- the repo/README, not in fxmanifest.
 description 'Core session utilities.'
-version '1.5.1'
+version '1.5.2'
 
 server_scripts {
     'config.lua',
