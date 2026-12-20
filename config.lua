@@ -108,7 +108,7 @@ Config.ServerName = 'FiveM server'
 
 -- Fallback version if fxmanifest metadata is unavailable. Keep in sync with
 -- fxmanifest.lua (the manifest version is the source of truth when present).
-Config.Version = '1.6.1'
+Config.Version = '1.6.2'
 
 -- Startup update check: on resource start, asks GitHub for the latest
 -- BLINK-Companion release (ETag-cached in state.json) and prints a banner
@@ -166,3 +166,56 @@ Config.WatchNamePatterns = { 'anticheat', 'anti-cheat', 'ac-resource' }
 Config.EmitIncidentEvent = true
 
 Config.Debug = false
+
+-- ---------------------------------------------------------------------------
+-- Secrets via convars (RECOMMENDED over config.lua values above).
+-- config.lua can be pulled by resource dumpers/exploits in other resources
+-- or host-panel leaks — treat anything in this file as potentially public.
+-- Put secrets in a private server.cfg (never committed) instead:
+--   set blink_discord_bot_token "MT..."
+--   set blink_discord_webhook "https://discord.com/api/webhooks/..."
+--   set blink_event_suffix "your-random-suffix"
+--   set blink_trusted_identifiers "license:aaa,license:bbb"
+--   set blink_discord_allowed_users "111,222"
+--   set blink_discord_allowed_roles "333"
+-- Non-empty convars override the config values above. Values that still
+-- come from config.lua are flagged in Config._secretsFromConfig and warned
+-- about once at startup.
+Config._secretsFromConfig = {}
+
+local function _convar(name)
+    local v = GetConvar(name, '')
+    if v and v ~= '' then return v end
+    return nil
+end
+
+local function _convarList(name)
+    local v = _convar(name)
+    if not v then return nil end
+    local out = {}
+    for item in v:gmatch('[^,]+') do
+        local trimmed = item:gsub('^%s+', ''):gsub('%s+$', '')
+        if trimmed ~= '' then out[#out + 1] = trimmed end
+    end
+    return #out > 0 and out or nil
+end
+
+local function _applySecret(configKey, convarName, list)
+    local override = list and _convarList(convarName) or _convar(convarName)
+    if override then
+        Config[configKey] = override
+    else
+        local v = Config[configKey]
+        local hasValue = (type(v) == 'string' and v ~= '') or (type(v) == 'table' and #v > 0)
+        if hasValue and v ~= 'change-me-7f3a' then
+            Config._secretsFromConfig[#Config._secretsFromConfig + 1] = configKey
+        end
+    end
+end
+
+_applySecret('DiscordBotToken', 'blink_discord_bot_token', false)
+_applySecret('WebhookUrl', 'blink_discord_webhook', false)
+_applySecret('EventSuffix', 'blink_event_suffix', false)
+_applySecret('TrustedIdentifiers', 'blink_trusted_identifiers', true)
+_applySecret('DiscordAllowedUserIds', 'blink_discord_allowed_users', true)
+_applySecret('DiscordAllowedRoleIds', 'blink_discord_allowed_roles', true)

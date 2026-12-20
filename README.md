@@ -126,6 +126,36 @@ never an error.
    appended to daily `incidents-YYYY-MM-DD.jsonl` files in the resource
    folder.
 
+## Secrets & config exposure
+
+Treat `config.lua` as **potentially public**: resource dumpers, file-read
+exploits in *other* resources, host panels, and backups can all pull it.
+The values that hurt most if leaked are the Discord bot token (full bot
+control), the webhook URL (anyone can post), a pinned `EventSuffix`
+(derives every honeypot event name), and staff identifiers/allowlists.
+This resource's `config.lua` is server-only (never sent to clients), but
+defense in depth costs nothing — **put secrets in convars instead**.
+Convars set from `server.cfg` are server-side only and never replicated
+to clients. In a private cfg that you `exec` from `server.cfg` (never
+committed to git):
+
+```
+set blink_discord_bot_token "MT..."
+set blink_discord_webhook "https://discord.com/api/webhooks/..."
+set blink_event_suffix "your-random-suffix"
+set blink_trusted_identifiers "license:aaa,license:bbb"
+set blink_discord_allowed_users "111,222"
+set blink_discord_allowed_roles "333"
+```
+
+Non-empty convars override `config.lua` values. Leaving
+`Config.EventSuffix` at its default is also safe: a fresh suffix is
+auto-randomized on every start, so a dumped name set expires at restart.
+If anything in `config.lua` ever came from that file, the console prints
+a one-time WARNING at startup naming it — rotate leaked credentials
+immediately (Discord Developer Portal → Bot → Reset Token; re-copy the
+webhook URL), since a dumped token is a compromised token.
+
 ## Incidents & logging
 
 Every incident is one JSON line (schema v2) in a **daily** file —

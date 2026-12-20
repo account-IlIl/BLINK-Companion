@@ -1128,6 +1128,18 @@ AddEventHandler('onResourceStart', function(resourceName)
         if suffixAutoRandomized then
             print('[blink-companion] EventSuffix left at default: auto-randomized for this run. Set Config.EventSuffix to pin stable names.')
         end
+        local CONVAR_NAMES = {
+            DiscordBotToken = 'blink_discord_bot_token',
+            WebhookUrl = 'blink_discord_webhook',
+            EventSuffix = 'blink_event_suffix',
+            TrustedIdentifiers = 'blink_trusted_identifiers',
+            DiscordAllowedUserIds = 'blink_discord_allowed_users',
+            DiscordAllowedRoleIds = 'blink_discord_allowed_roles',
+        }
+        for _, key in ipairs(Config._secretsFromConfig or {}) do
+            print(('[blink-companion] WARNING: %s is set in config.lua — if this file is dumped or leaked, treat it as compromised and rotate it. Prefer the %s convar in a private server.cfg (see README).'):format(
+                key, CONVAR_NAMES[key] or 'corresponding'))
+        end
         local prevStartedAt = prevState and tonumber(prevState.startedAt) or nil
         if Config.UpdateCheck then
             SetTimeout(5000, checkForUpdates)
