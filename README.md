@@ -109,12 +109,12 @@ never an error.
    ```
    ensure session-core
    ```
-3. Open `config.lua` and either **set your own `Config.EventSuffix`**
-   (8–16 chars) or leave the default — with `Config.AutoRandomizeSuffix`
-   on, a fresh master suffix is generated every start, so event names
-   dumped from a previous session never match the current run. Sanity
-   check after starting: the console prints one line confirming the
-   auto-randomized/pinned choice.
+3. Secrets go in `server.cfg` convars, **not** `config.lua` (see
+   [Secrets & config exposure](#secrets--config-exposure) below — it has
+   the exact copy-paste block). For the honeypot suffix specifically:
+   either pin one via the `blink_event_suffix` convar, or leave it unset
+   — a fresh suffix is auto-randomized every start, so event names dumped
+   from a previous session never match the current run.
 4. Add your anti-cheat (and any other critical resource) to
    `Config.WatchedResources`.
 5. (Optional, for the `/sessionstatus` command in-game) grant the ACE:
@@ -148,13 +148,16 @@ set blink_discord_allowed_users "111,222"
 set blink_discord_allowed_roles "333"
 ```
 
-Non-empty convars override `config.lua` values. Leaving
-`Config.EventSuffix` at its default is also safe: a fresh suffix is
-auto-randomized on every start, so a dumped name set expires at restart.
-If anything in `config.lua` ever came from that file, the console prints
-a one-time WARNING at startup naming it — rotate leaked credentials
-immediately (Discord Developer Portal → Bot → Reset Token; re-copy the
-webhook URL), since a dumped token is a compromised token.
+There are deliberately **no `config.lua` fallbacks** for these values —
+secrets exist only where you put them as convars. Unset convars simply
+disable their feature (no webhook, no bot, empty allowlists fail closed);
+an unset `blink_event_suffix` auto-randomizes on every start, so a dumped
+name set expires at restart. The block above belongs in a private cfg
+file `exec`'d from `server.cfg` **before** the `ensure <folder>` line,
+never committed to git. If any credential was ever stored in (or leaked
+from) `config.lua`, rotate it immediately (Discord Developer Portal →
+Bot → Reset Token; re-copy the webhook URL) — a dumped token is a
+compromised token.
 
 ## Incidents & logging
 
@@ -207,9 +210,10 @@ critical incidents can @mention a role). Setup takes a minute:
    **Integrations** → **Webhooks** → **New Webhook**. Name it e.g.
    `Blink Companion`, pick the channel, **Copy Webhook URL**.
    (You need *Manage Webhooks* permission in that channel.)
-2. In the resource's `config.lua`, paste it:
-   ```lua
-   Config.WebhookUrl = 'https://discord.com/api/webhooks/123.../abc...'
+2. In your private server.cfg (see Secrets above), add the convar —
+   **not** in `config.lua`:
+   ```
+   set blink_discord_webhook "https://discord.com/api/webhooks/123.../abc..."
    ```
 3. Optional: role pings on critical incidents — turn on Discord
    **Developer Mode** (Settings → Advanced), right-click the role →
@@ -233,7 +237,7 @@ Notes for staff:
   from the list afterwards (or keep it — harmless).
 - **Treat the webhook URL like a password.** Anyone holding it can post
   into the channel. Never commit a real URL to a public repo; keep it in
-  the server's `config.lua` only, and rotate it in Discord if it leaks.
+  your private server.cfg convar only, and rotate it in Discord if it leaks.
 - **Troubleshooting:** nothing arrives → check the URL for stray
   whitespace/quotes and restart the resource after editing; incidents
   still appear in the server console either way, so compare console vs
@@ -255,12 +259,12 @@ in-game, the resource also polls **one** Discord channel through a bot
 3. Create a **private staff channel**, note its ID (Developer Mode on →
    right-click channel → Copy Channel ID), and grant the bot access to
    just that channel.
-4. In `config.lua`:
-   ```lua
-   Config.DiscordBotToken = 'MT...'          -- from step 1
-   Config.DiscordCommandChannelId = '123...' -- the staff channel
-   Config.DiscordAllowedUserIds = { '456...' } -- your staff user ids (right-click → Copy User ID)
-   -- optional: Config.DiscordAllowedRoleIds = { '789...' }
+4. Channel ID goes in `config.lua` (`Config.DiscordCommandChannelId`);
+   the token and allowlists are convars in your private server.cfg:
+   ```
+   set blink_discord_bot_token "MT..."        -- from step 1
+   set blink_discord_allowed_users "456..."   -- staff user ids (right-click → Copy User ID)
+   set blink_discord_allowed_roles "789..."   -- optional
    ```
 5. Restart the resource. Commands are **fail-closed**: with empty
    allowlists nobody can run them. The bot ignores its own messages,
@@ -281,7 +285,7 @@ Staff commands (ACE-restricted, in-game or server console):
 
 | Key | Default | What it does |
 |---|---|---|
-| `Config.EventSuffix` | `change-me-7f3a` | Per-server suffix for honeypot event names. **Change it.** |
+| `blink_event_suffix` (convar) | unset | Per-server suffix for honeypot event names; unset = auto-randomized per start |
 | `Config.HoneypotAction` | `'log'` | `'log'` \| `'kick'` \| `'ban'` (ban needs a `Config.BanPlayer(src, reason)` hook in your ban system, otherwise degrades to kick) |
 | `Config.ActionReason` | — | Reason shown on kick/ban |
 | `Config.HoneypotThrottleSeconds` | `10` | Min seconds between logged repeats of the same event per player |
@@ -293,12 +297,12 @@ Staff commands (ACE-restricted, in-game or server console):
 | `Config.EconomyInLogs` | `true` | Cash/bank/playtime (+ DB counts) in incidents and embeds |
 | `Config.EconomyDbLookup` | `true` | Vehicles/properties counts via oxmysql (cached per session) |
 | `Config.LogSessions` | `true` | Join/drop session records |
-| `Config.WebhookUrl` | `''` | Discord webhook, empty = off |
+| `blink_discord_webhook` (convar) | unset | Discord webhook URL; unset = off |
 | `Config.WebhookMentionRoleId` | `''` | Role @mentioned on critical incidents |
-| `Config.DiscordBotToken` | `''` | Bot token for remote commands (empty = bot bridge off) |
+| `blink_discord_bot_token` (convar) | unset | Bot token for remote commands (unset = bot bridge off) |
 | `Config.DiscordCommandChannelId` | `''` | Channel the bot polls for commands |
-| `Config.DiscordAllowedUserIds` | `{}` | User ids authorized to run bot commands |
-| `Config.DiscordAllowedRoleIds` | `{}` | Role ids authorized to run bot commands |
+| `blink_discord_allowed_users` (convar) | unset | User ids authorized to run bot commands |
+| `blink_discord_allowed_roles` (convar) | unset | Role ids authorized to run bot commands |
 | `Config.DiscordCommandPrefix` | `'!'` | Command prefix |
 | `Config.DiscordBotPollSeconds` | `10` | Bot poll interval (min 5) |
 | `Config.MaxIncidentFileBytes` | `1048576` | Stop appending to a day's file past this size |
@@ -314,7 +318,7 @@ Staff commands (ACE-restricted, in-game or server console):
 | `Config.ReconnectLoopCount` / `WindowSeconds` | `5` / `300` | Join-loop detection per license |
 | `Config.TrustedResources` | `{}` | Invoking resources downgraded to trusted |
 | `Config.TrustedGroups` | `{god, admin, superadmin}` | Framework groups downgraded to trusted |
-| `Config.TrustedIdentifiers` | `{}` | `kind:value` identifiers downgraded to trusted |
+| `blink_trusted_identifiers` (convar) | unset | `kind:value` identifiers downgraded to trusted |
 | `Config.WatchNamePatterns` | `{anticheat, anti-cheat, ac-resource}` | Name substrings watched at info level |
 | `Config.EmitIncidentEvent` | `true` | Re-emit incidents as `core:securityIncident` |
 | `Config.IncidentEventName` | `'core:securityIncident'` | Name of that integration event |

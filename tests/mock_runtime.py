@@ -66,7 +66,7 @@ lua.globals().RegisterCommand = lambda name, fn, restricted: commands.update({na
 lua.globals().TriggerClientEvent = lambda *a: None
 lua.globals().PerformHttpRequest = _capture_webhook
 lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
-lua.globals().GetResourceMetadata = lambda res, key: "1.6.2"
+lua.globals().GetResourceMetadata = lambda res, key: "1.6.3"
 lua.globals().SetTimeout = lambda ms, fn: timeouts.append(fn)
 lua.globals().ClearTimeout = lambda tid: None
 
@@ -349,8 +349,8 @@ timeouts[-1]()
 sent_headers = {str(k): v for k, v in update_requests[-1][4].items()}
 check(sent_headers.get("If-None-Match") == '"e1"', "ETag sent on revalidation")
 update_requests[-1][1](200, _json2.dumps({"tag_name": "v9.9.9"}), lua.table_from({}))
-check("UPDATE AVAILABLE: v9.9.9 (you have v1.6.2)" in lua.globals()._printed_text(), "banner printed for newer release")
-check("started v1.6.2" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
+check("UPDATE AVAILABLE: v9.9.9 (you have v1.6.3)" in lua.globals()._printed_text(), "banner printed for newer release")
+check("started v1.6.3" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
 
 timeouts[-1]()
 update_requests[-1][1](200, "not-json{{{", lua.table_from({}))  # malformed body: no error (would raise here)
@@ -405,11 +405,11 @@ check(lua.globals().Config.DiscordBotToken == "convar-token-123", "convar overri
 check(lua.globals().Config.DiscordAllowedUserIds[1] == "42" and lua.globals().Config.DiscordAllowedUserIds[2] == "43",
       "convar list parses into allowed users")
 CONVARS.clear()
-lua.globals().Config.DiscordBotToken = "from-config-token"
-lua.globals().Config._secretsFromConfig = lua.table_from(["DiscordBotToken"])
-for _fn in handlers.get("onResourceStart", []):
-    _fn("blink-companion")
-check("Prefer the blink_discord_bot_token convar" in lua.globals()._printed_text(), "startup warns when secret lives in config.lua")
+with open(os.path.join(ROOT, "config.lua"), encoding="utf-8") as fh:
+    lua.execute(fh.read())
+check(lua.globals().Config.DiscordBotToken is None and lua.globals().Config.WebhookUrl is None,
+      "no config.lua fallback secrets (convar-only)")
+check("Prefer the blink_discord_bot_token convar" not in lua.globals()._printed_text(), "no config-secret warning machinery")
 
 print("incident lines:", content().count("\n"))
 print("\nRESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILURES: {fails}")

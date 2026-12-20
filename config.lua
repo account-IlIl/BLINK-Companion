@@ -7,11 +7,10 @@ Config = {}
 -- review and never kicks or bans anybody on its own. Actions below are
 -- opt-in and off unless you explicitly enable them.
 
--- Master suffix honeypot event names are derived from (per-event hashes, so
--- no two honeypots share a visible suffix). CHANGE THIS per server, or leave
--- the default and let AutoRandomizeSuffix generate a fresh one on every
--- start. 8-16 chars, [a-z0-9].
-Config.EventSuffix = 'change-me-7f3a'
+-- Honeypot event-name suffix: CONVAR-ONLY (see bottom of this file).
+-- Set blink_event_suffix in your private server.cfg to pin stable names,
+-- or leave it unset and AutoRandomizeSuffix generates a fresh master
+-- suffix on every start (recommended — dumped names expire at restart).
 Config.AutoRandomizeSuffix = true
 
 -- Name of the internal server event incidents are re-emitted on for other
@@ -70,28 +69,21 @@ Config.AltDetection = true
 -- Also write session join/drop records (not just honeypots)?
 Config.LogSessions = true
 
--- Discord webhook URL for incident alerts. Empty = off (recommended default;
--- incidents are always logged to the server console and incidents.jsonl).
+-- Discord webhook URL for incident alerts: CONVAR-ONLY (see bottom of
+-- this file; unset = off, incidents still go to console + files).
 -- Role to @mention on critical incidents (role id, empty = nobody).
 Config.WebhookMentionRoleId = ''
 
 -- Remote staff commands via a Discord BOT (webhooks cannot receive
 -- commands). Create a bot in the Discord Developer Portal (Application →
 -- Bot → Reset Token), invite it to your server with View Channel + Send
--- Messages on ONE private staff channel, then set:
---   Config.DiscordBotToken          = 'MT...' (secret — never commit it)
---   Config.DiscordCommandChannelId  = '123...' (that channel's id)
--- Commands are fail-closed: nobody is authorized until you list user ids
--- here (right-click user in Discord with Developer Mode on → Copy User ID)
--- and/or role ids (right-click role → Copy Role ID).
+-- Messages on ONE private staff channel. Token + allowlists are
+-- CONVAR-ONLY (see bottom of this file); the channel id is not a
+-- credential and stays here.
 -- Commands: !status !recent [n] [type] !player <id|name> !players !help
-Config.DiscordBotToken = ''
 Config.DiscordCommandChannelId = ''
-Config.DiscordAllowedUserIds = {}
-Config.DiscordAllowedRoleIds = {}
 Config.DiscordCommandPrefix = '!'
 Config.DiscordBotPollSeconds = 10
-Config.WebhookUrl = ''
 
 -- Cap for incidents.jsonl appends: once the file passes this size (bytes),
 -- new incidents still go to console/webhook but stop appending to the file
@@ -108,7 +100,7 @@ Config.ServerName = 'FiveM server'
 
 -- Fallback version if fxmanifest metadata is unavailable. Keep in sync with
 -- fxmanifest.lua (the manifest version is the source of truth when present).
-Config.Version = '1.6.2'
+Config.Version = '1.6.3'
 
 -- Startup update check: on resource start, asks GitHub for the latest
 -- BLINK-Companion release (ETag-cached in state.json) and prints a banner
@@ -152,9 +144,7 @@ Config.ReconnectLoopWindowSeconds = 300
 -- way for honeypot/money incidents. Staff accounts still get logged at info.
 Config.TrustedResources = {}
 Config.TrustedGroups = { 'god', 'admin', 'superadmin' }
-Config.TrustedIdentifiers = {
-    -- 'license:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
-}
+-- TrustedIdentifiers are CONVAR-ONLY (blink_trusted_identifiers, see bottom).
 
 -- Watch stops of resources whose name matches these plain substrings, even
 -- if not listed in WatchedResources (logged at info). Catches anti-cheat
@@ -168,20 +158,19 @@ Config.EmitIncidentEvent = true
 Config.Debug = false
 
 -- ---------------------------------------------------------------------------
--- Secrets via convars (RECOMMENDED over config.lua values above).
+-- Secrets are CONVAR-ONLY. There are deliberately no config.lua fallbacks:
 -- config.lua can be pulled by resource dumpers/exploits in other resources
--- or host-panel leaks — treat anything in this file as potentially public.
--- Put secrets in a private server.cfg (never committed) instead:
+-- or host-panel leaks, so treat anything in this file as potentially
+-- public. Add these to a private server.cfg (never committed, `set` — not
+-- `setr` — so they are server-only and never replicated to clients):
 --   set blink_discord_bot_token "MT..."
 --   set blink_discord_webhook "https://discord.com/api/webhooks/..."
 --   set blink_event_suffix "your-random-suffix"
 --   set blink_trusted_identifiers "license:aaa,license:bbb"
 --   set blink_discord_allowed_users "111,222"
 --   set blink_discord_allowed_roles "333"
--- Non-empty convars override the config values above. Values that still
--- come from config.lua are flagged in Config._secretsFromConfig and warned
--- about once at startup.
-Config._secretsFromConfig = {}
+-- Unset convars simply leave the matching feature off (webhook/bot) or
+-- empty (allowlists fail closed). See README "Secrets & config exposure".
 
 local function _convar(name)
     local v = GetConvar(name, '')
@@ -200,22 +189,16 @@ local function _convarList(name)
     return #out > 0 and out or nil
 end
 
-local function _applySecret(configKey, convarName, list)
+local function _applyConvar(configKey, convarName, list)
     local override = list and _convarList(convarName) or _convar(convarName)
     if override then
         Config[configKey] = override
-    else
-        local v = Config[configKey]
-        local hasValue = (type(v) == 'string' and v ~= '') or (type(v) == 'table' and #v > 0)
-        if hasValue and v ~= 'change-me-7f3a' then
-            Config._secretsFromConfig[#Config._secretsFromConfig + 1] = configKey
-        end
     end
 end
 
-_applySecret('DiscordBotToken', 'blink_discord_bot_token', false)
-_applySecret('WebhookUrl', 'blink_discord_webhook', false)
-_applySecret('EventSuffix', 'blink_event_suffix', false)
-_applySecret('TrustedIdentifiers', 'blink_trusted_identifiers', true)
-_applySecret('DiscordAllowedUserIds', 'blink_discord_allowed_users', true)
-_applySecret('DiscordAllowedRoleIds', 'blink_discord_allowed_roles', true)
+_applyConvar('DiscordBotToken', 'blink_discord_bot_token', false)
+_applyConvar('WebhookUrl', 'blink_discord_webhook', false)
+_applyConvar('EventSuffix', 'blink_event_suffix', false)
+_applyConvar('TrustedIdentifiers', 'blink_trusted_identifiers', true)
+_applyConvar('DiscordAllowedUserIds', 'blink_discord_allowed_users', true)
+_applyConvar('DiscordAllowedRoleIds', 'blink_discord_allowed_roles', true)
