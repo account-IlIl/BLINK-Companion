@@ -1021,21 +1021,34 @@ local function handleBotCommand(content)
     end
 end
 
+local botPollGen = 0
 local pollDiscordCommands
 pollDiscordCommands = function()
     if botPollRunning then return end
     if not discordBotConfigured() then return end
     botPollRunning = true
+    botPollGen = botPollGen + 1
+    local gen = botPollGen
     local function scheduleNext()
+        if gen ~= botPollGen then return end
+        botPollGen = botPollGen + 1 -- invalidate the watchdog / late callback
         botPollRunning = false
         local waitSec = math.max(5, tonumber(Config.DiscordBotPollSeconds) or 10)
         botPollTimer = SetTimeout(waitSec * 1000, pollDiscordCommands)
     end
+    -- Watchdog: if the HTTP callback never fires (hung request), resume
+    -- polling instead of stalling forever. A late callback for this
+    -- generation is dropped by the gen check in scheduleNext's caller.
+    local watchdogMs = (math.max(5, tonumber(Config.DiscordBotPollSeconds) or 10) * 2 + 15) * 1000
+    SetTimeout(watchdogMs, function()
+        if gen == botPollGen and botPollRunning then scheduleNext() end
+    end)
     local path = '/channels/' .. tostring(Config.DiscordCommandChannelId) .. '/messages?limit=20'
     if botLastMessageId then path = path .. '&after=' .. tostring(botLastMessageId) end
     local okCall = pcall(function()
         PerformHttpRequest('https://discord.com/api/v10' .. path,
             function(status, body)
+                if gen ~= botPollGen then return end -- watchdog already rescheduled; drop stale response
                 if status == 200 and body then
                     local okDec, msgs = pcall(json.decode, body)
                     if okDec and type(msgs) == 'table' then

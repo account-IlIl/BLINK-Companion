@@ -411,6 +411,16 @@ check(lua.globals().Config.DiscordBotToken is None and lua.globals().Config.Webh
       "no config.lua fallback secrets (convar-only)")
 check("Prefer the blink_discord_bot_token convar" not in lua.globals()._printed_text(), "no config-secret warning machinery")
 
+# bot poll watchdog: a hung request (callback never fires) must not stall polling
+lua.globals().Config.DiscordBotToken = "test-token"  # convar section above cleared it
+lua.globals().Config.DiscordCommandChannelId = "12345"
+_nreq = len(bot_requests)
+timeouts[-1]()  # start a poll; withhold its callback
+check(len(bot_requests) == _nreq + 1, "poll issued before watchdog test")
+timeouts[-1]()  # watchdog fires for the hung poll -> reschedules
+timeouts[-1]()  # rescheduled poll runs -> new request captured
+check(len(bot_requests) == _nreq + 2, "watchdog resumes polling after hung request")
+
 print("incident lines:", content().count("\n"))
 print("\nRESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILURES: {fails}")
 sys.exit(1 if fails else 0)
