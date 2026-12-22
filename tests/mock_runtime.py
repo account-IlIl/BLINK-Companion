@@ -19,7 +19,17 @@ def add_handler(name, fn):
 
 lua.globals().RegisterNetEvent = lambda name: events.update({name: True})
 lua.globals().AddEventHandler = add_handler
-lua.globals().SaveResourceFile = lambda res, fname, content: files.update({fname: content}) or True
+FAIL_SAVES = [False]
+
+
+def _save_file(res, fname, content):
+    if FAIL_SAVES[0]:
+        return False
+    files.update({fname: content})
+    return True
+
+
+lua.globals().SaveResourceFile = _save_file
 lua.globals().LoadResourceFile = lambda res, fname: files.get(fname)
 lua.globals().GetCurrentResourceName = lambda: "blink-companion"
 NAMES = {21: "Alice", 22: "Alice", 41: "AliceA", 42: "BobB", 43: "AliceA", 51: "Rich",
@@ -44,6 +54,8 @@ timeouts = []
 
 bot_requests = []
 bot_replies = []
+bot_reply_calls = []
+timeout_delays = []
 
 
 def _capture_webhook(*args):
@@ -52,6 +64,7 @@ def _capture_webhook(*args):
         bot_requests.append(args)
     elif len(args) > 2 and args[2] == "POST" and "discord.com" in url:
         bot_replies.append(args[3])
+        bot_reply_calls.append(args)
     elif len(args) > 2 and args[2] == "GET":
         update_requests.append(args)
     elif len(args) > 3:
@@ -67,7 +80,12 @@ lua.globals().TriggerClientEvent = lambda *a: None
 lua.globals().PerformHttpRequest = _capture_webhook
 lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
 lua.globals().GetResourceMetadata = lambda res, key: "1.6.3"
-lua.globals().SetTimeout = lambda ms, fn: timeouts.append(fn)
+def _set_timeout(ms, fn):
+    timeouts.append(fn)
+    timeout_delays.append(ms)
+
+
+lua.globals().SetTimeout = _set_timeout
 lua.globals().ClearTimeout = lambda tid: None
 
 
@@ -128,6 +146,15 @@ def content():
 
 
 C = lua.globals().Config
+
+# Privacy defaults are opt-in (v1.6.4): assert the shipped posture, then
+# explicitly opt in for the rest of the suite (simulating an operator who
+# enabled IP/args sharing in convars/config for these checks).
+check(C.LogIpAddresses is False and C.DiscordSendIp is False and C.LogHoneypotArgs is False,
+      "privacy defaults off (ip local/discord, honeypot args)")
+C.LogIpAddresses = True
+C.DiscordSendIp = True
+C.LogHoneypotArgs = True
 
 
 def ev(prefix):
@@ -372,29 +399,95 @@ _msgs = [
     {"id": "1001", "content": "!help", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
 ]
 bot_requests[-1][1](200, _json2.dumps(_msgs), lua.table_from({}))
-check(len(bot_replies) == 1 and "commands" in str(bot_replies[-1]).lower(), "only allowlisted user's command answered")
+check(len(bot_replies) == 0, "first sync establishes cursor without replaying historical commands")
 
 timeouts[-1]()  # next poll preserves cursor
 check("after=1002" in bot_requests[-1][0], "poll cursor advances past newest message")
 bot_requests[-1][1](200, _json2.dumps([
     {"id": "1003", "content": "!player Rich", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
+    {"id": "1001", "content": "!help", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
 ]), lua.table_from({}))
 check(any("Rich" in str(b) and "$1,250" in str(b) for b in bot_replies), "!player reply carries economy snapshot")
+check(len(bot_replies) == 2, "only allowlisted user's new command answered (1001 was pre-cursor)")
+
+# delivery failure counting: fail the last reply's HTTP callback, then !status shows it
+bot_reply_calls[-1][1](500)
+timeouts[-1]()
+bot_requests[-1][1](200, _json2.dumps([
+    {"id": "1004", "content": "!status", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
+]), lua.table_from({}))
+check(any("Bot delivery failures" in str(b) and "1" in str(b) for b in bot_replies), "delivery failure counted in status")
+
+# 429 backoff honors Retry-After
+timeouts[-1]()
+bot_requests[-1][1](429, "", lua.table_from({"Retry-After": "7"}))
+check(timeout_delays[-1] == 7000, "429 honours Retry-After delay")
 
 C.DiscordAllowedUserIds = lua.table_from({})
 _n_replies = len(bot_replies)
 timeouts[-1]()
 bot_requests[-1][1](200, _json2.dumps([
-    {"id": "1004", "content": "!status", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
+    {"id": "1005", "content": "!status", "author": {"id": "42", "bot": False}, "member": {"roles": []}},
 ]), lua.table_from({}))
 check(len(bot_replies) == _n_replies, "empty allowlist fails closed (nobody authorized)")
 
 C.DiscordAllowedUserIds = lua.table_from(["42"])
 timeouts[-1]()
 bot_requests[-1][1](200, _json2.dumps([
-    {"id": "1005", "content": "!status", "author": {"id": "42", "bot": True}, "member": {"roles": []}},
+    {"id": "1006", "content": "!status", "author": {"id": "42", "bot": True}, "member": {"roles": []}},
 ]), lua.table_from({}))
 check(len(bot_replies) == _n_replies, "bot's own messages ignored")
+
+# persistence: rotation caps each part, failed saves queue + flush, oversize alone, midnight, purge
+import datetime as _dt
+
+lua.globals().BlinkFramework.name = "standalone"  # joins flush immediately again
+
+C.MaxIncidentFileBytes = 550
+commands["sessionpurge"](0)  # clean slate: pre-existing part1 predates the 550 cap
+lua.globals().source = 91
+handlers["playerJoining"][0]()
+lua.globals().source = 92
+handlers["playerJoining"][0]()
+lua.globals().source = 93
+handlers["playerJoining"][0]()
+_today = _dt.datetime.utcnow().strftime("%Y-%m-%d")
+_today_parts = {k: v for k, v in files.items() if _today in k}
+check(len(_today_parts) >= 2, "incident rotation created multiple parts")
+check(all(len(v.encode()) <= 550 or v.count("\n") <= 1 for v in _today_parts.values()),
+      "multi-line parts respect the byte cap (single oversized records may exceed alone)")
+
+FAIL_SAVES[0] = True
+lua.globals().source = 94
+handlers["playerJoining"][0]()
+commands["sessionstatus"](0)
+import re as _re
+check(_re.search(r"pending=[1-9]", lua.globals()._printed_text()) is not None, "failed save queues as pending (visible in status)")
+FAIL_SAVES[0] = False
+lua.globals().source = 95
+handlers["playerJoining"][0]()
+check('"source": 91' in content() or '"source": 94' in content(), "pending incident flushed after save recovery")
+
+C.MaxIncidentFileBytes = 100
+lua.globals().source = 96
+handlers["playerJoining"][0]()
+_oversize = [len(v.encode()) for k, v in files.items() if _today in k and len(v.encode()) > 100]
+check(len(_oversize) >= 1, "oversized single record written alone beyond cap")
+
+lua.execute("""
+_origDate = os.date
+os.date = function(f, t)
+  if f and f:find('%%Y') then return '2027-01-01' end
+  return _origDate(f, t)
+end
+""")
+lua.globals().source = 97
+handlers["playerJoining"][0]()
+check(any(k.startswith("incidents-2027-01-01") for k in files), "midnight rollover starts a new daily file")
+lua.execute("os.date = _origDate")
+
+commands["sessionpurge"](0)
+check(all(v == "" for k, v in files.items() if _today in k), "sessionpurge truncates today's parts")
 
 # convar secrets: overrides win over config; config-sourced secrets warn at startup
 CONVARS["blink_discord_bot_token"] = "convar-token-123"
@@ -414,6 +507,8 @@ check("Prefer the blink_discord_bot_token convar" not in lua.globals()._printed_
 # bot poll watchdog: a hung request (callback never fires) must not stall polling
 lua.globals().Config.DiscordBotToken = "test-token"  # convar section above cleared it
 lua.globals().Config.DiscordCommandChannelId = "12345"
+for _fn in handlers.get("onResourceStart", []):
+    _fn("blink-companion")  # schedules update check, then bot poll last
 _nreq = len(bot_requests)
 timeouts[-1]()  # start a poll; withhold its callback
 check(len(bot_requests) == _nreq + 1, "poll issued before watchdog test")

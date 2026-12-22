@@ -44,9 +44,10 @@ Config.WatchedResources = {
 -- Blink client-side scan. Remove entries you don't need.
 Config.LogIdentifierTypes = { 'license', 'discord' }
 
--- Player IP addresses: collected into local incidents when true (the server
--- already sees these via txAdmin; this just records them alongside).
-Config.LogIpAddresses = true
+-- Player IP addresses: OPT-IN. When true, IPs are recorded in local
+-- incidents (the server already sees these via txAdmin; this just records
+-- them alongside). Default OFF — enable deliberately.
+Config.LogIpAddresses = false
 
 -- Economy snapshot in incidents/Discord embeds: cash, bank and playtime
 -- from the live framework player object, plus owned vehicles/properties
@@ -57,9 +58,9 @@ Config.LogIpAddresses = true
 Config.EconomyInLogs = true
 Config.EconomyDbLookup = true
 
--- Also include the IP in Discord webhook embeds. IPs are personal data —
--- only enable this with a private, staff-only logs channel.
-Config.DiscordSendIp = true
+-- Also include the IP in Discord webhook/bot embeds. OPT-IN (default off):
+-- IPs are personal data — only enable with a private, staff-only channel.
+Config.DiscordSendIp = false
 
 -- Alt-account linkage: flag when a license connects from an IP (or Discord
 -- id) previously tied to a DIFFERENT license. Tracked internally even if
@@ -85,10 +86,17 @@ Config.DiscordCommandChannelId = ''
 Config.DiscordCommandPrefix = '!'
 Config.DiscordBotPollSeconds = 10
 
--- Cap for incidents.jsonl appends: once the file passes this size (bytes),
--- new incidents still go to console/webhook but stop appending to the file
--- so a spammy problem can't grow it forever. Rotate/delete manually.
+-- Incident archive sizing: each daily part file is capped at
+-- MaxIncidentFileBytes (checked BEFORE writing, newline included — a part
+-- never exceeds the cap except a single oversized record written alone).
+-- Full parts rotate to numbered siblings (incidents-YYYY-MM-DD.2.jsonl …)
+-- up to MaxIncidentPartsPerDay, and never beyond IncidentRetentionBytes
+-- total per day; when full, the oldest part is truncated and reused so
+-- the archive stays bounded and the newest evidence survives. Failed
+-- writes queue in memory (see /sessionstatus storage counters).
 Config.MaxIncidentFileBytes = 1048576
+Config.MaxIncidentPartsPerDay = 5
+Config.IncidentRetentionBytes = 5242880
 
 -- ---------------------------------------------------------------------------
 -- v1.1.0 detection tuning (all detections are log-only incidents unless
@@ -107,9 +115,13 @@ Config.Version = '1.6.3'
 -- in the server console if you're behind. One cheap request per restart.
 Config.UpdateCheck = true
 
--- Log the (truncated) arguments a honeypot was fired with. Menus often pass
--- the target/amount, which is useful evidence. Keep on; values are capped.
-Config.LogHoneypotArgs = true
+-- Log the (truncated) arguments a honeypot was fired with (local incident
+-- file + server event). OPT-IN (default off); values are capped.
+Config.LogHoneypotArgs = false
+
+-- Also include those arguments in Discord webhook embeds. Separate gate
+-- from LogHoneypotArgs (default off).
+Config.WebhookSendArgs = false
 
 -- Burst escalation: this many honeypot hits from one player inside the
 -- window escalates the incident to critical severity.

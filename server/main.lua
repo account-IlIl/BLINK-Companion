@@ -19,6 +19,20 @@
 -- (standalone works), and fail-soft per handler.
 
 local RESOURCE_STARTED_AT = os.time()
+
+local function randHex(n)
+    local chars = '0123456789abcdef'
+    local out = ''
+    for _ = 1, n do
+        local idx = math.random(1, 16)
+        out = out .. chars:sub(idx, idx)
+    end
+    return out
+end
+
+math.randomseed(((os.time() % 1000003) * 7919 + math.floor(os.clock() * 1000) % 100000) % 2147483647)
+local INSTANCE_ID = randHex(16)
+
 local SUFFIX = Config.EventSuffix or 'changeme'
 local suffixAutoRandomized = false
 if (SUFFIX == 'changeme' or SUFFIX == 'change-me-7f3a') and Config.AutoRandomizeSuffix ~= false then
@@ -277,7 +291,9 @@ local function sendWebhook(payload)
         addField(fields, 'Resource', cleanText(payload.resourceName), true)
     end
     addField(fields, 'Event', payload.event and cleanText(payload.event) or nil, true)
-    addField(fields, 'Arguments', payload.argsPreview and cleanText(payload.argsPreview) or nil, false)
+    if Config.WebhookSendArgs then
+        addField(fields, 'Arguments', payload.argsPreview and cleanText(payload.argsPreview) or nil, false)
+    end
     if payload.durationSeconds then
         addField(fields, 'Session duration', formatDuration(payload.durationSeconds), true)
     end
@@ -383,6 +399,154 @@ local function refreshEconomySnapshot(src)
     end
 end
 
+-- ------------------------------------------------------- incident storage
+-- Daily part files with pre-write size checks (newline included), a total
+-- retention budget, verified saves, and an in-memory retry queue. Part
+-- contents are cached after first load (FiveM's SaveResourceFile rewrites
+-- whole files; the cache avoids re-reading up to 1 MiB per incident).
+local storage = { persisted = 0, failed = 0, pending = {}, files = {}, currentPart = {} }
+local lastStorageWarnAt = 0
+
+local function partFileName(dateStr, part)
+    if part <= 1 then return ('incidents-%s.jsonl'):format(dateStr) end
+    return ('incidents-%s.%d.jsonl'):format(dateStr, part)
+end
+
+local function maxIncidentParts()
+    local maxBytes = math.max(1, Config.MaxIncidentFileBytes or 1048576)
+    local retention = Config.IncidentRetentionBytes or 5242880
+    local byRetention = math.max(1, math.floor(retention / maxBytes))
+    local byConfig = Config.MaxIncidentPartsPerDay or 5
+    return math.max(1, math.min(byConfig, math.max(byRetention, 1)))
+end
+
+local function loadPart(fname)
+    local st = storage.files[fname]
+    if st then return st end
+    local content = ''
+    local ok, loaded = pcall(LoadResourceFile, GetCurrentResourceName(), fname)
+    if ok and loaded then content = loaded end
+    st = { content = content, size = #content }
+    storage.files[fname] = st
+    return st
+end
+
+local function savePart(fname, st)
+    local ok, saved = pcall(SaveResourceFile, GetCurrentResourceName(), fname, st.content)
+    return ok and saved ~= false
+end
+
+local function discoverPart(dateStr)
+    local maxBytes = Config.MaxIncidentFileBytes or 1048576
+    local cap = maxIncidentParts()
+    local part = 1
+    while part <= cap do
+        local st = loadPart(partFileName(dateStr, part))
+        if st.size < maxBytes then break end
+        if part == cap then break end
+        part = part + 1
+    end
+    storage.currentPart[dateStr] = part
+    return part
+end
+
+local function writeIncidentLine(line)
+    local dateStr = os.date('!%Y-%m-%d')
+    local maxBytes = Config.MaxIncidentFileBytes or 1048576
+    local cap = maxIncidentParts()
+    local lineBytes = #line + 1 -- newline included in the budget
+    local part = storage.currentPart[dateStr] or discoverPart(dateStr)
+    local fname = partFileName(dateStr, part)
+    local st = loadPart(fname)
+    -- Advance until a part with room (wrapping truncates the oldest part).
+    -- A plain next-part step is not enough after wrap-around reuse, when
+    -- the following parts still hold the previous cycle's records.
+    local guard = 0
+    while st.size > 0 and st.size + lineBytes > maxBytes do
+        guard = guard + 1
+        if guard > cap + 1 then break end
+        if part < cap then
+            part = part + 1
+            storage.currentPart[dateStr] = part
+            fname = partFileName(dateStr, part)
+            st = loadPart(fname)
+        else
+            -- Retention full: truncate the oldest part and reuse it so the
+            -- newest evidence always survives within the budget.
+            local oldestName = partFileName(dateStr, 1)
+            local ost = loadPart(oldestName)
+            ost.content = ''
+            ost.size = 0
+            if not savePart(oldestName, ost) then return false end
+            counts.storageTruncatedParts = (counts.storageTruncatedParts or 0) + 1
+            part = 1
+            storage.currentPart[dateStr] = 1
+            fname = oldestName
+            st = ost
+        end
+    end
+    -- A single record larger than the cap is written alone into an empty
+    -- part (explicitly allowed; the NEXT record rotates away).
+    local prevContent, prevSize = st.content, st.size
+    st.content = prevContent .. line .. '\n'
+    st.size = prevSize + lineBytes
+    if savePart(fname, st) then
+        storage.persisted = storage.persisted + 1
+        return true
+    end
+    st.content, st.size = prevContent, prevSize
+    return false
+end
+
+local function queuePendingLine(line)
+    if #storage.pending < 100 then
+        storage.pending[#storage.pending + 1] = line
+    else
+        storage.failed = storage.failed + 1
+    end
+end
+
+local function persistLine(line)
+    while #storage.pending > 0 do
+        if writeIncidentLine(storage.pending[1]) then
+            table.remove(storage.pending, 1)
+        else
+            break
+        end
+    end
+    if #storage.pending == 0 then
+        if not writeIncidentLine(line) then
+            queuePendingLine(line)
+        end
+    else
+        queuePendingLine(line)
+    end
+    if #storage.pending > 0 then
+        local now = os.time()
+        if now - lastStorageWarnAt >= 60 then
+            lastStorageWarnAt = now
+            print(('[blink-companion] WARNING: incident storage failing — %d pending (see /sessionstatus)'):format(#storage.pending))
+        end
+    end
+end
+
+local function purgeTodayIncidents()
+    local dateStr = os.date('!%Y-%m-%d')
+    local purged = 0
+    for part = 1, maxIncidentParts() do
+        local fname = partFileName(dateStr, part)
+        local st = storage.files[fname]
+        if st and st.size > 0 then
+            st.content = ''
+            st.size = 0
+            if savePart(fname, st) then purged = purged + 1 end
+        end
+    end
+    storage.pending = {}
+    storage.currentPart[dateStr] = 1
+    return purged
+end
+
 local function appendIncident(payload, opts)
     opts = opts or {}
     seq = seq + 1
@@ -398,6 +562,18 @@ local function appendIncident(payload, opts)
         payload.framework = fw.framework or BlinkFramework.name
         payload.job = fw.job
         payload.frameworkGroup = fw.group
+    end
+
+    payload.serverInstanceId = INSTANCE_ID
+    payload.eventId = (function()
+        local h = 5381
+        local s = tostring(seq) .. '|' .. tostring(payload.ts) .. '|' .. tostring(payload.type) .. '|' .. tostring(payload.source)
+        for i = 1, #s do h = ((h * 33) + string.byte(s, i)) % 281474976710656 end
+        return ('%012x'):format(h)
+    end)()
+    if payload.source ~= nil then
+        local sessForId = sessions[tostring(payload.source)]
+        if sessForId and sessForId.sessionId then payload.sessionId = sessForId.sessionId end
     end
 
     if payload.source ~= nil and Config.LogIpAddresses and not payload.ip then
@@ -460,14 +636,11 @@ local function appendIncident(payload, opts)
         })
         line = okFallback and fallback or nil
     end
-    pcall(function()
-        if not line then return end
-        local fname = incidentFileName()
-        local existing = LoadResourceFile(GetCurrentResourceName(), fname) or ''
-        if #existing <= (Config.MaxIncidentFileBytes or 1048576) then
-            SaveResourceFile(GetCurrentResourceName(), fname, existing .. line .. '\n')
-        end
-    end)
+    if line then
+        persistLine(line)
+    else
+        storage.failed = storage.failed + 1
+    end
 
     sendWebhook(payload)
 
@@ -787,6 +960,36 @@ end
 local botLastMessageId = nil
 local botPollTimer = nil
 local botPollRunning = false
+local botCursorInitialized = false
+local bot429Streak = 0
+local botSeenIds = {}
+local botSeenCount = 0
+
+local function markBotMessageSeen(id)
+    local key = tostring(id)
+    if botSeenIds[key] then return true end
+    botSeenIds[key] = true
+    botSeenCount = botSeenCount + 1
+    if botSeenCount > 1000 then
+        botSeenIds = {}
+        botSeenCount = 0
+        botSeenIds[key] = true
+        botSeenCount = 1
+    end
+    return false
+end
+
+local function persistBotCursor()
+    local prev = readState() or {}
+    prev.botLastMessageId = botLastMessageId
+    prev.startedAt = prev.startedAt or RESOURCE_STARTED_AT
+    prev.cleanShutdown = false
+    prev.version = currentVersion()
+    prev.updateEtag = updateCache.etag
+    prev.updateLatest = updateCache.latest
+    prev.updateCheckedAt = updateCache.checkedAt
+    writeState(prev)
+end
 
 local function discordBotConfigured()
     return Config.DiscordBotToken and Config.DiscordBotToken ~= ''
@@ -821,7 +1024,14 @@ local function discordReply(embed)
     local channelId = tostring(Config.DiscordCommandChannelId)
     pcall(function()
         PerformHttpRequest('https://discord.com/api/v10/channels/' .. channelId .. '/messages',
-            function() end, 'POST',
+            function(status)
+                if status and status >= 400 then
+                    counts.botDeliveryFailures = (counts.botDeliveryFailures or 0) + 1
+                    if Config.Debug then
+                        print(('[blink-companion] discord bot reply failed (HTTP %s)'):format(tostring(status)))
+                    end
+                end
+            end, 'POST',
             json.encode({ embeds = { embed } }),
             {
                 ['Authorization'] = 'Bot ' .. Config.DiscordBotToken,
@@ -844,6 +1054,13 @@ local function botStatusEmbed()
     addField(fields, 'Incidents', tostring(counts.total) .. ' (honeypots: ' .. tostring(counts.honeypots or 0) .. ')', true)
     addField(fields, 'Active sessions', tostring(active), true)
     addField(fields, 'Watched resources', tostring(#(Config.WatchedResources or {})), true)
+    addField(fields, 'Privacy',
+        ('IP local=%s discord=%s · args local=%s webhook=%s'):format(
+            Config.LogIpAddresses and 'on' or 'off', Config.DiscordSendIp and 'on' or 'off',
+            Config.LogHoneypotArgs and 'on' or 'off', Config.WebhookSendArgs and 'on' or 'off'), false)
+    addField(fields, 'Incident storage',
+        ('persisted=%d pending=%d failed=%d'):format(storage.persisted, #storage.pending, storage.failed), false)
+    addField(fields, 'Bot delivery failures', tostring(counts.botDeliveryFailures or 0), true)
     if Config.UpdateCheck then
         local upd = 'not checked yet'
         if updateCache.latest then
@@ -893,19 +1110,7 @@ local function botRecentEmbed(args)
 end
 
 local function botPlayerEmbed(query)
-    local foundSrc, foundSession = nil, nil
-    local numericId = tonumber(query)
-    for srcKey, sess in pairs(sessions) do
-        local name = sess.name or playerNameOf(tonumber(srcKey))
-        local match = false
-        if numericId then
-            match = tostring(srcKey) == tostring(query)
-        elseif name then
-            match = string.find(string.lower(name), string.lower(query), 1, true) ~= nil
-        end
-        if match then foundSrc, foundSession = tonumber(srcKey), sess break end
-    end
-    if not foundSrc then
+    local function notFoundEmbed()
         return {
             title = '🔍 Player not found',
             description = ('No connected player matches `%s`. Try `!players` for the current list.'):format(cleanText(query)),
@@ -913,6 +1118,57 @@ local function botPlayerEmbed(query)
             footer = { text = botFooter('player') },
             timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ'),
         }
+    end
+    local foundSrc, foundSession = nil, nil
+    local numericId = tonumber(query)
+    if numericId then
+        -- Exact server ID wins outright.
+        foundSession = sessions[tostring(numericId)]
+        if foundSession then foundSrc = numericId end
+    else
+        local qlower = string.lower(query)
+        local exacts, partials = {}, {}
+        for srcKey, sess in pairs(sessions) do
+            local name = sess.name or playerNameOf(tonumber(srcKey))
+            if name then
+                if string.lower(name) == qlower then
+                    exacts[#exacts + 1] = { src = tonumber(srcKey), sess = sess, name = name }
+                elseif string.find(string.lower(name), qlower, 1, true) then
+                    partials[#partials + 1] = { src = tonumber(srcKey), sess = sess, name = name }
+                end
+            end
+        end
+        local function ambiguousEmbed(candidates)
+            table.sort(candidates, function(a, b) return (a.name or '') < (b.name or '') end)
+            local lines = {}
+            for _, c in ipairs(candidates) do
+                lines[#lines + 1] = ('`%s` — ID %s'):format(cleanText(c.name or '?'), tostring(c.src))
+            end
+            return {
+                title = '🔍 Multiple players match',
+                description = truncate(table.concat(lines, '\n'), 1500) ..
+                    '\n\nUse the exact ID or full name to narrow it down.',
+                color = WEBHOOK_COLORS.medium,
+                footer = { text = botFooter('player') },
+                timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+            }
+        end
+        if #exacts == 1 then
+            foundSrc, foundSession = exacts[1].src, exacts[1].sess
+        elseif #exacts > 1 then
+            return ambiguousEmbed(exacts)
+        elseif #partials == 1 then
+            foundSrc, foundSession = partials[1].src, partials[1].sess
+        elseif #partials > 1 then
+            return ambiguousEmbed(partials)
+        end
+    end
+    if not foundSrc then
+        return notFoundEmbed()
+    end
+    -- Revalidate: the session must still be the one we resolved.
+    if sessions[tostring(foundSrc)] ~= foundSession then
+        return notFoundEmbed()
     end
     local identifiers = collectIdentifiers(foundSrc)
     local econ = nil
@@ -1029,11 +1285,11 @@ pollDiscordCommands = function()
     botPollRunning = true
     botPollGen = botPollGen + 1
     local gen = botPollGen
-    local function scheduleNext()
+    local function scheduleNext(waitOverride)
         if gen ~= botPollGen then return end
         botPollGen = botPollGen + 1 -- invalidate the watchdog / late callback
         botPollRunning = false
-        local waitSec = math.max(5, tonumber(Config.DiscordBotPollSeconds) or 10)
+        local waitSec = waitOverride or math.max(5, tonumber(Config.DiscordBotPollSeconds) or 10)
         botPollTimer = SetTimeout(waitSec * 1000, pollDiscordCommands)
     end
     -- Watchdog: if the HTTP callback never fires (hung request), resume
@@ -1043,23 +1299,42 @@ pollDiscordCommands = function()
     SetTimeout(watchdogMs, function()
         if gen == botPollGen and botPollRunning then scheduleNext() end
     end)
-    local path = '/channels/' .. tostring(Config.DiscordCommandChannelId) .. '/messages?limit=20'
+    local path = '/channels/' .. tostring(Config.DiscordCommandChannelId) .. '/messages?limit=100'
     if botLastMessageId then path = path .. '&after=' .. tostring(botLastMessageId) end
     local okCall = pcall(function()
         PerformHttpRequest('https://discord.com/api/v10' .. path,
-            function(status, body)
+            function(status, body, respHeaders)
                 if gen ~= botPollGen then return end -- watchdog already rescheduled; drop stale response
+                if status == 429 then
+                    bot429Streak = bot429Streak + 1
+                    local retryAfter = tonumber(findHeader(respHeaders, 'retry-after')) or 0
+                    local baseWait = math.max(5, tonumber(Config.DiscordBotPollSeconds) or 10)
+                    local waitSec = retryAfter > 0 and retryAfter
+                        or math.min(300, baseWait * (2 ^ math.min(bot429Streak - 1, 5)))
+                    scheduleNext(waitSec)
+                    return
+                end
+                if status == 200 then bot429Streak = 0 end
                 if status == 200 and body then
                     local okDec, msgs = pcall(json.decode, body)
                     if okDec and type(msgs) == 'table' then
                         if #msgs > 0 and msgs[1] and msgs[1].id then
                             botLastMessageId = msgs[1].id -- newest first
                         end
-                        for i = #msgs, 1, -1 do
-                            local msg = msgs[i]
-                            if type(msg) == 'table' and discordAuthorized(msg) then
-                                handleBotCommand(msg.content)
+                        if not botCursorInitialized then
+                            -- First sync: establish the cursor WITHOUT
+                            -- replaying historical commands after a restart.
+                            botCursorInitialized = true
+                            persistBotCursor()
+                        else
+                            for i = #msgs, 1, -1 do
+                                local msg = msgs[i]
+                                if type(msg) == 'table' and msg.id and not markBotMessageSeen(msg.id)
+                                    and discordAuthorized(msg) then
+                                    handleBotCommand(msg.content)
+                                end
                             end
+                            persistBotCursor()
                         end
                     end
                 elseif Config.Debug then
@@ -1131,6 +1406,8 @@ AddEventHandler('onResourceStart', function(resourceName)
             updateCache.etag = prevState.updateEtag
             updateCache.latest = prevState.updateLatest
             updateCache.checkedAt = tonumber(prevState.updateCheckedAt) or nil
+            botLastMessageId = prevState.botLastMessageId
+            botCursorInitialized = botLastMessageId ~= nil
         end
         writeState({ startedAt = now, cleanShutdown = false, version = currentVersion(),
                      updateEtag = updateCache.etag, updateLatest = updateCache.latest,
@@ -1249,7 +1526,7 @@ local function handlePlayerJoining(playerName)
     local now = os.time()
     local identifiers = collectIdentifiers(src)
     local license = collectIdentifiers(src, { 'license' }).license
-    sessions[srcKey] = { joinedAt = now, name = playerName, license = license }
+    sessions[srcKey] = { joinedAt = now, name = playerName, license = license, sessionId = randHex(16) }
     joinQueue = {}
 
     if license then
@@ -1482,9 +1759,21 @@ RegisterCommand('sessionstatus', function(src)
             updateText = ' update=not-checked-yet'
         end
     end
-    chatOrPrint(src, ('[blink-companion] framework=%s uptime=%ds incidents=%d (honeypots=%d) activeSessions=%d watched=%d file=%s%s'):format(
+    local partNow = storage.currentPart[os.date('!%Y-%m-%d')] or 1
+    local curFile = partFileName(os.date('!%Y-%m-%d'), partNow)
+    local curSt = storage.files[curFile]
+    chatOrPrint(src, ('[blink-companion] framework=%s uptime=%ds incidents=%d (honeypots=%d) activeSessions=%d watched=%d file=%s (%dB) storage(persisted=%d pending=%d failed=%d) privacy(ip=%s ipDiscord=%s args=%s)%s'):format(
         BlinkFramework and BlinkFramework.name or 'standalone', os.time() - RESOURCE_STARTED_AT,
-        counts.total, counts.honeypots or 0, active, #(Config.WatchedResources or {}), incidentFileName(), updateText))
+        counts.total, counts.honeypots or 0, active, #(Config.WatchedResources or {}), curFile,
+        curSt and curSt.size or 0, storage.persisted, #storage.pending, storage.failed,
+        Config.LogIpAddresses and 'on' or 'off', Config.DiscordSendIp and 'on' or 'off',
+        Config.LogHoneypotArgs and 'on' or 'off', updateText))
+end, true)
+
+-- Purge today's incident parts (ACE-restricted; also via Discord bot).
+RegisterCommand('sessionpurge', function(src)
+    local n = purgeTodayIncidents()
+    chatOrPrint(src, ('[blink-companion] purged %d incident part(s) for today; pending cleared.'):format(n))
 end, true)
 
 RegisterCommand('sessionrecent', function(src, args)
