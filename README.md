@@ -1,5 +1,7 @@
 # BLINK-Companion by ox0n
 
+<p align="center"><img width="180" alt="BLINK-Companion by ox0n" src="logo.png"></p>
+
 Server-side companion for [Blink](https://github.com/account-IlIl/BLINK) PC-checks: honeypot events, resource-stop alerts, session/economy snapshots, alt-account linkage.
 
 > **Work in progress.** Results and functionality are not guaranteed — incidents are leads for staff review, never auto-bans. Log-only by default.

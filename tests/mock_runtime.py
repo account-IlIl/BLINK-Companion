@@ -79,7 +79,7 @@ lua.globals().RegisterCommand = lambda name, fn, restricted: commands.update({na
 lua.globals().TriggerClientEvent = lambda *a: None
 lua.globals().PerformHttpRequest = _capture_webhook
 lua.globals().TriggerEvent = lambda *a: printed.append("EVENT " + str(a[0]))
-lua.globals().GetResourceMetadata = lambda res, key: "1.6.4"
+lua.globals().GetResourceMetadata = lambda res, key: "1.6.5"
 def _set_timeout(ms, fn):
     timeouts.append(fn)
     timeout_delays.append(ms)
@@ -376,8 +376,8 @@ timeouts[-1]()
 sent_headers = {str(k): v for k, v in update_requests[-1][4].items()}
 check(sent_headers.get("If-None-Match") == '"e1"', "ETag sent on revalidation")
 update_requests[-1][1](200, _json2.dumps({"tag_name": "v9.9.9"}), lua.table_from({}))
-check("UPDATE AVAILABLE: v9.9.9 (you have v1.6.4)" in lua.globals()._printed_text(), "banner printed for newer release")
-check("started v1.6.4" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
+check("UPDATE AVAILABLE: v9.9.9 (you have v1.6.5)" in lua.globals()._printed_text(), "banner printed for newer release")
+check("started v1.6.5" in lua.globals()._printed_text(), "startup banner uses fxmanifest version (not hardcoded)")
 
 timeouts[-1]()
 update_requests[-1][1](200, "not-json{{{", lua.table_from({}))  # malformed body: no error (would raise here)

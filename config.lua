@@ -108,7 +108,7 @@ Config.ServerName = 'FiveM server'
 
 -- Fallback version if fxmanifest metadata is unavailable. Keep in sync with
 -- fxmanifest.lua (the manifest version is the source of truth when present).
-Config.Version = '1.6.4'
+Config.Version = '1.6.5'
 
 -- Startup update check: on resource start, asks GitHub for the latest
 -- BLINK-Companion release (ETag-cached in state.json) and prints a banner
